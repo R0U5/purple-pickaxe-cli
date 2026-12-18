@@ -1724,7 +1724,7 @@ function lineLR(left, right) {
 function rule(label) {
   const width = termWidth();
   const head = label ? `  ${label} ` : '  ';
-  return C.dim(head + '─'.repeat(Math.max(0, width - stripAnsi(head).length)));
+  return C.accent(head + '─'.repeat(Math.max(0, width - stripAnsi(head).length)));
 }
 
 function humanMins(m) {
@@ -1737,7 +1737,7 @@ function humanMins(m) {
 function progressBar(cur, req, width) {
   const pct = req > 0 ? Math.max(0, Math.min(100, Math.round((cur / req) * 100))) : (cur > 0 ? 100 : 0);
   const filled = req > 0 ? Math.max(0, Math.min(width, Math.round((width * pct) / 100))) : 0;
-  return { pct, bar: C.cyan('█'.repeat(filled)) + C.dim('░'.repeat(width - filled)) };
+  return { pct, bar: C.accent('█'.repeat(filled)) + C.dim('░'.repeat(width - filled)) };
 }
 
 function activeDrop(camp) {
