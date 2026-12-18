@@ -152,7 +152,7 @@ const makeTheme = (accentCode) => ({
 const TWITCH_THEME = makeTheme('95'); // purple/magenta
 const KICK_THEME = makeTheme('92');   // slime green (bright green)
 // Back-compat alias (twitch code paths still reference C.*)
-const C = { ...TWITCH_THEME, cyan: (s) => paint('96', s), magenta: TWITCH_THEME.accent };
+const C = { ...TWITCH_THEME, cyan: TWITCH_THEME.accent, magenta: TWITCH_THEME.accent };
 const THEME = { twitch: TWITCH_THEME, kick: KICK_THEME };
 const SERVICE_LABEL = { twitch: 'TWITCH', kick: 'KICK' };
 const themeFor = (svc) => THEME[svc] || TWITCH_THEME;
