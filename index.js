@@ -1,0 +1,2284 @@
+#!/usr/bin/env node
+// Purple Pickaxe CLI - Twitch Drop Miner (API-only, no browser)
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const readline = require('readline');
+const { spawn } = require('node:child_process');
+let WebSocket; try { WebSocket = require('ws'); } catch { WebSocket = null; }
+
+const VERSION = '1.10.0';
+const TWITCH_GQL = 'https://gql.twitch.tv/gql';
+const CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
+const CLAIM_DROP_HASH = 'a455deea71bdc9015b78eb49f4acfbce8baa7ccbedd28e549bb025bd0f751930';
+const INVENTORY_HASH = 'd86775d0ef16a63a33ad52e80eaff963b2d5b72fada7c991504a57496e1d8e4b';
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const TWITCH_ORIGIN = 'https://www.twitch.tv';
+const BROWSER_HEADERS = {
+  'User-Agent': USER_AGENT,
+  'Accept': 'application/json, text/plain, */*',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Origin': TWITCH_ORIGIN,
+  'Referer': TWITCH_ORIGIN + '/',
+};
+// Twitch only credits ONE drop session at a time, so watching more than one
+// channel cannot speed anything up (verified: a second channel's campaign did
+// not advance while the first was earning).
+const MAX_WATCH_SLOTS = 1;
+const POLL_MS = 20000;
+const CLAIM_RETRY_MS = 90000;
+const REPROMPT_MS = 15 * 60000;
+const BATCH_SIZE = 15; // Twitch GQL caps root field aliases at 15 per request
+const MAX_CANDIDATES = 90;
+const PLAYBACK_HASH = 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9';
+const CURRENT_DROP_HASH = '4d06b702d25d652afb9ef835d2a550031f1cf762b193523a92166f40ea3d142b';
+const WATCH_INTERVAL_MS = 20000;
+
+const DATA_DIR = path.join(__dirname, '.purple-pickaxe');
+const TOKEN_FILE = path.join(DATA_DIR, 'token');
+const PID_FILE = path.join(DATA_DIR, 'cli.pid');
+const DEVICE_FILE = path.join(DATA_DIR, 'device-id');
+const BROWSER_PORT_FILE = path.join(DATA_DIR, 'browser-port');
+const BROWSER_PORT = 9845;
+const CHROME_PROFILE = path.join(DATA_DIR, 'browser-profile');
+const CHROME_CANDIDATES = [
+  path.join(process.env.LOCALAPPDATA || '', 'agent-browser', 'browsers'),
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  process.env.CHROME_PATH,
+].filter(Boolean);
+const CLAIM_LOG = path.join(DATA_DIR, 'claims.log');
+const clientId_fp = { deviceId: null, sessionId: null, clientVersion: null };
+
+const args = process.argv.slice(2);
+const argValue = (n) => {
+  const eq = args.find(a => a.startsWith(n + '='));
+  if (eq) return eq.slice(n.length + 1);
+  const i = args.indexOf(n);
+  return i !== -1 && i + 1 < args.length ? args[i + 1] : null;
+};
+const hasFlag = (n) => args.includes(n);
+
+const debug = hasFlag('--debug') || hasFlag('--verbose');
+const oneshot = hasFlag('--oneshot');
+const viewOnly = hasFlag('--view-only');
+const quiet = hasFlag('--quiet');
+const jsonOut = hasFlag('--json');
+const showVersion = hasFlag('--version') || hasFlag('-v');
+const showHelp = hasFlag('--help') || hasFlag('-h');
+const autoMode = hasFlag('--auto');
+const catalogMode = hasFlag('--catalog');
+const gameArg = argValue('--game') || argValue('-g') || null;
+const gameMode = !!gameArg;
+let channelList = argValue('--channels') || argValue('--channel') || argValue('-c') || null;
+if (gameMode) channelList = null;
+
+if (showVersion) { console.log(`purple-pickaxe-cli ${VERSION}`); process.exit(0); }
+if ((hasFlag('--game') || hasFlag('-g')) && !gameArg) {
+  console.error('--game needs a game name (example: --game rust)');
+  process.exit(1);
+}
+
+const isTTY = !!process.stdout.isTTY;
+const noColor = !!process.env.NO_COLOR;
+const useColor = isTTY && !noColor;
+
+if (process.platform === 'win32' && process.stdout.isTTY) {
+  try { require('node:child_process').execSync('chcp 65001', { stdio: 'ignore' }); } catch {}
+}
+
+if (showHelp) {
+  console.log(`purple-pickaxe ${VERSION}
+
+USAGE
+  node index.js [options]
+
+  node index.js --login          one-time browser login
+  node index.js                  auto-discover and watch
+  node index.js -c oilrats       specific channel
+  node index.js --game rust      collect every drop for a game
+  node index.js --oneshot        one poll + claim, exit
+
+  --game, -g <name>   mine a whole game: index all its campaigns, watch the
+                      best eligible live channel, and switch automatically as
+                      drops complete or streams go offline.
+  --oneshot           run a single scan/pick/claim pass and print the dashboard.
+  --catalog           print the collected-vs-missing reward catalog and exit.
+  --json              machine-readable output.
+  --debug             verbose internals.`);
+  process.exit(0);
+}
+
+const paint = (code, s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : `${s}`);
+const C = { bold: paint.bind(null, '1'), dim: paint.bind(null, '90'), cyan: paint.bind(null, '96'), green: paint.bind(null, '32'), yellow: paint.bind(null, '33'), red: paint.bind(null, '31'), magenta: paint.bind(null, '95') };
+C.bold = (s) => (useColor ? `\x1b[1m${s}\x1b[0m` : s);
+C.dim = (s) => (useColor ? `\x1b[90m${s}\x1b[0m` : s);
+C.cyan = (s) => (useColor ? `\x1b[96m${s}\x1b[0m` : s);
+C.green = (s) => (useColor ? `\x1b[32m${s}\x1b[0m` : s);
+C.yellow = (s) => (useColor ? `\x1b[33m${s}\x1b[0m` : s);
+C.red = (s) => (useColor ? `\x1b[31m${s}\x1b[0m` : s);
+C.magenta = (s) => (useColor ? `\x1b[95m${s}\x1b[0m` : s);
+const GLYPH = { check: '✔', cross: '✖', arrow: '→', dot: '•', ready: '◆', live: '●', offline: '○', spin: ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'] };
+
+let token = null;
+let userId = null;
+let accountLogin = null;
+const eventsLog = [];
+let inventory = new Map();
+const watch = new Map();
+const gains = new Map();
+const claimBackoff = new Map();
+const claimPrompted = new Map();
+let pendingClaim = false;
+let spinIdx = 0;
+let statusLine = 'starting…';
+let campaignError = null;
+let wantsReselect = false;
+const startedAt = Date.now();
+
+function claimLog(msg) {
+  try { fs.appendFileSync(CLAIM_LOG, new Date().toISOString() + ' ' + msg.replace(/\x1b\[[0-9;]*m/g, '') + '\n'); } catch {}
+}
+function logEvent(msg) {
+  eventsLog.push({ ts: Date.now(), msg });
+  if (eventsLog.length > 60) eventsLog.shift();
+  if (jsonOut) console.error(`${new Date().toLocaleTimeString()}  ${msg.replace(/\x1b\[[0-9;]*m/g, '')}`);
+  else if (quiet) console.log(`${new Date().toLocaleTimeString()}  ${msg.replace(/\x1b\[[0-9;]*m/g, '')}`);
+}
+const shortId = (id) => (id || '?').slice(0, 8);
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// token / pid
+const loadToken = () => { try { return fs.readFileSync(TOKEN_FILE, 'utf8').trim() || null; } catch { return null; } };
+function saveToken(t) { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(TOKEN_FILE, t.trim(), 'utf8'); }
+function acquirePidLock() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (fs.existsSync(PID_FILE)) {
+    const old = parseInt(fs.readFileSync(PID_FILE, 'utf8').trim(), 10);
+    if (old && old !== process.pid) {
+      try { process.kill(old, 0); return false; }
+      catch (e) { if (e.code !== 'ESRCH') return false; }
+    }
+  }
+  fs.writeFileSync(PID_FILE, String(process.pid), 'utf8');
+  return true;
+}
+function releasePidLock() {
+  try { if (fs.readFileSync(PID_FILE, 'utf8').trim() === String(process.pid)) fs.unlinkSync(PID_FILE); } catch {}
+}
+
+// fingerprint
+function initFingerprint() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  try { clientId_fp.deviceId = fs.readFileSync(DEVICE_FILE, 'utf8').trim() || null; } catch {}
+  if (!clientId_fp.deviceId) {
+    clientId_fp.deviceId = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    fs.writeFileSync(DEVICE_FILE, clientId_fp.deviceId, 'utf8');
+  }
+  clientId_fp.sessionId = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+}
+async function refreshClientVersion() {
+  try {
+    const html = await (await fetch('https://www.twitch.tv', { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(15000) })).text();
+    const m = html.match(/window\.__twilightBuildID\s*=\s*"([0-9a-f-]{36})"/);
+    if (m) clientId_fp.clientVersion = m[1];
+  } catch {}
+  if (!clientId_fp.clientVersion) clientId_fp.clientVersion = 'ef928475-9403-42f2-8a34-55784bd08e16';
+}
+
+// GQL
+function authFail(where) {
+  errorPanel('Twitch rejected the auth token (401)', `Token expired or rotated. Failed at: ${where}`, 'Copy the auth-token cookie from logged-in twitch.tv, then:\n  node index.js --token "TOKEN"');
+  browserShutdown();
+  releasePidLock();
+  process.exit(1);
+}
+// TV/smartbox client: NOT subject to the web Kasada integrity gate.
+const TV_CLIENT_ID = 'ue6666qo983tsx6so1t0vnawi233wa';
+const TV_UA = 'Dalvik/2.1.0 (Linux; U; Android 16; SM-S911B Build/TP1A.220624.014) tv.twitch.android.app/31.8.0/3108006';
+const TV_TOKEN_FILE = path.join(DATA_DIR, 'token-tv');
+const loadTvToken = () => { try { return fs.readFileSync(TV_TOKEN_FILE, 'utf8').trim() || null; } catch { return null; } };
+
+const integrity = { token: null, expiresAt: 0 };
+async function ensureIntegrity() {
+  if (integrity.token && Date.now() < integrity.expiresAt) return integrity.token;
+  try {
+    const res = await fetch('https://gql.twitch.tv/integrity', {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Client-Id': CLIENT_ID, 'Authorization': `OAuth ${token}`, 'X-Device-Id': clientId_fp.deviceId },
+      body: '{}', signal: AbortSignal.timeout(15000),
+    });
+    const j = await res.json();
+    if (!j?.token) throw new Error('no token');
+    integrity.token = j.token;
+    integrity.expiresAt = j.expiration ? Math.min(j.expiration, Date.now() + 25 * 60000) : Date.now() + 25 * 60000;
+    return integrity.token;
+  } catch (e) { return null; }
+}
+
+async function gql(payload, extraHeaders) {
+  const headers = { ...BROWSER_HEADERS, 'Client-Id': CLIENT_ID, 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `OAuth ${token}`;
+  if (clientId_fp.deviceId) headers['X-Device-Id'] = clientId_fp.deviceId;
+  if (clientId_fp.sessionId) headers['Client-Session-Id'] = clientId_fp.sessionId;
+  if (clientId_fp.clientVersion) headers['Client-Version'] = clientId_fp.clientVersion;
+  if (extraHeaders) Object.assign(headers, extraHeaders);
+  try {
+    const res = await fetch(TWITCH_GQL, { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(20000) });
+    if (res.status === 401 || res.status === 403) return { __unauthorized: true };
+    if (res.status === 429) return { __rate_limited: true, retryAfterMs: (parseInt(res.headers.get('retry-after') || '0', 10) || 30) * 1000 };
+    const j = await res.json();
+    if (debug && j?.errors) console.error(C.dim('[gql] ' + JSON.stringify(j.errors).slice(0, 250)));
+    return j;
+  } catch (e) { return { __network_error: String(e.message || e) }; }
+}
+const gqlQuery = (query, variables, extraHeaders) => gql({ query, variables }, extraHeaders);
+const gqlPersisted = (hash, operationName, variables, extraHeaders) => gql({ operationName, variables, extensions: { persistedQuery: { version: 1, sha256Hash: hash } } }, extraHeaders);
+
+// inventory
+// We ask for the campaign allowlist + game id here (not just progress) so the UI
+// can tell which in-progress campaigns are actually collectable on a given
+// channel. viewerDropCampaigns alone is NOT enough: Twitch omits campaigns that
+// are already in the user's inventory, which is exactly why a channel's active
+// team drop (e.g. Team hJune Turret on blooprint) never showed as active.
+const INVENTORY_CAMPAIGN_FIELDS = `id name status endAt game { id displayName }
+  allow { isEnabled channels { id name } }
+  timeBasedDrops { id name requiredMinutesWatched requiredSubs endAt
+    self { currentMinutesWatched isClaimed dropInstanceID }
+    benefitEdges { benefit { name } } }`;
+
+function normalizeCampaign(c, fromPersisted) {
+  const allowChannels = (c.allow?.channels || []).filter(ch => ch && ch.name);
+  const drops = (c.timeBasedDrops || []).slice()
+    .sort((a, b) => (a.requiredMinutesWatched || 0) - (b.requiredMinutesWatched || 0))
+    .map(d => ({
+      id: d.id, name: d.name || null,
+      reward: d.benefitEdges?.[0]?.benefit?.name || d.name || null,
+      required: d.requiredMinutesWatched || 0,
+      requiredSubs: d.requiredSubs || 0,
+      current: d.self?.currentMinutesWatched || 0,
+      claimed: !!d.self?.isClaimed,
+      instanceId: d.self?.dropInstanceID || null,
+    }));
+  return {
+    id: c.id, name: c.name || null, status: c.status || null,
+    game: c.game?.displayName || c.game?.name || null,
+    gameId: c.game?.id || null, endsAt: c.endAt || null,
+    allowEnabled: !!c.allow?.isEnabled,
+    allowChannels: allowChannels.map(ch => ch.name),
+    allowChannelIds: allowChannels.map(ch => ch.id).filter(Boolean),
+    fromPersisted: !!fromPersisted,
+    drops,
+  };
+}
+
+// earned rewards (the authoritative "what have I collected" catalog)
+// ---------------------------------------------------------------------------
+// self.isClaimed on a channel campaign is NOT reliable: Twitch keeps returning
+// isClaimed:false for drops that were genuinely claimed (verified against
+// earnedDropRewards). So settlement decisions are made here, from the account's
+// own reward ledger:
+//   currentUser.inventory.earnedDropRewards — item name + campaign id + status
+//   currentUser.inventory.gameEventDrops    — flat historical ledger of names
+// Both list every reward ever earned, independent of channel/dashboard queries
+// that hide or misreport them. A drop is COLLECTED when its reward name (or its
+// item id) appears here; a campaign is fully collected when every one of its
+// drops is.
+const EARNED_REWARDS_QUERY = `query {
+  currentUser { inventory {
+    earnedDropRewards(first: 500) {
+      edges { node { id status earnedAt
+        item { id name }
+        campaign { id name status game { id displayName } } } }
+      pageInfo { hasNextPage endCursor }
+    }
+  } }
+}`;
+let earnedItems = new Set();      // lowercased reward/item names already collected
+let earnedItemIds = new Set();    // raw item ids (CUSTOM_ID_* etc.)
+let earnedCampaignIds = new Set();// campaign ids with at least one collected reward
+let earnedCampaignNames = new Map(); // campaignId -> name
+let earnedLoaded = false;
+// Raw ledger of every earned reward id+name, used for team-drop gap detection.
+let earnedLedger = new Map(); // itemId -> name
+
+function normalizeEarnedName(s) { return String(s || '').trim().toLowerCase(); }
+
+async function fetchEarnedRewards() {
+  const r = await gqlQuery(EARNED_REWARDS_QUERY);
+  if (r?.__unauthorized) authFail('earned rewards');
+  if (r?.__rate_limited) return false;
+  let edges = r?.data?.currentUser?.inventory?.earnedDropRewards?.edges || null;
+  if (!edges) {
+    // The named/raw query can be schema-gated; the persisted Inventory op is a
+    // stable fallback that still carries the ledger.
+    const p = await gqlPersisted(INVENTORY_HASH, 'Inventory', { fetchRewardCampaigns: true });
+    if (p?.__unauthorized) authFail('earned rewards');
+    edges = p?.data?.currentUser?.inventory?.earnedDropRewards?.edges || null;
+  }
+  if (!edges) return false;
+  const items = new Set(), itemIds = new Set(), campIds = new Set(), campNames = new Map();
+  for (const e of edges) {
+    const n = e?.node; if (!n) continue;
+    if (n.item?.name) items.add(normalizeEarnedName(n.item.name));
+    if (n.item?.id) itemIds.add(String(n.item.id));
+    if (n.campaign?.id) {
+      campIds.add(String(n.campaign.id));
+      if (n.campaign.name) campNames.set(String(n.campaign.id), n.campaign.name);
+    }
+  }
+  earnedItems = items; earnedItemIds = itemIds; earnedCampaignIds = campIds; earnedCampaignNames = campNames;
+  const ledger = new Map();
+  for (const e of edges) {
+    const n = e?.node; if (!n) continue;
+    if (n.item?.id) ledger.set(String(n.item.id), n.item.name || null);
+  }
+  earnedLedger = ledger;
+  earnedLoaded = true;
+  return true;
+}
+
+// Names that came from the gameEventDrops ledger augment the set (older ledger
+// entries occasionally predate earnedDropRewards rows).
+async function fetchEarnedLedger() {
+  const r = await gqlQuery(`query { currentUser { inventory { gameEventDrops { id name totalCount } } } }`);
+  if (r?.__unauthorized) authFail('earned ledger');
+  if (r?.__rate_limited) return false;
+  const arr = r?.data?.currentUser?.inventory?.gameEventDrops || null;
+  if (!arr) return false;
+  const items = new Set(earnedItems), itemIds = new Set(earnedItemIds);
+  const ledger = new Map(earnedLedger);
+  for (const g of arr) {
+    if (g?.name) items.add(normalizeEarnedName(g.name));
+    if (g?.id) { itemIds.add(String(g.id)); if (!ledger.has(String(g.id))) ledger.set(String(g.id), g.name || null); }
+  }
+  earnedItems = items; earnedItemIds = itemIds; earnedLedger = ledger;
+  return true;
+}
+
+// Team/streamer drops share one benefit "parent" id and are numbered with a
+// custom suffix (…_CUSTOM_ID_<n>), one per streamer. Twitch never exposes these
+// campaigns on any channel when they are uncollected, so a missing campaign left
+// the CLI blind (e.g. Team Picco "LEDOO Avatar"). The account ledger lets us
+// infer the missing ones: inside a parent whose slots are mostly claimed, any
+// gap in the numeric range is an uncollected reward we do not own yet.
+const TEAM_NAME_RE = /^team\s+/i;
+function missingTeamDrops() {
+  const parents = new Map(); // parentId -> Map(n -> name)
+  for (const [id, name] of earnedLedger) {
+    const m = String(id).match(/^(.*)_CUSTOM_ID_(\d+)$/);
+    if (!m) continue;
+    if (!TEAM_NAME_RE.test(String(name || ''))) continue;
+    if (!parents.has(m[1])) parents.set(m[1], new Map());
+    parents.get(m[1]).set(Number(m[2]), { name: name || `slot ${m[2]}`, customId: id });
+  }
+  const out = [];
+  for (const [parentId, entries] of parents) {
+    if (entries.size < 3) continue; // too few to infer a contiguous team block
+    const nums = [...entries.keys()].sort((a, b) => a - b);
+    const present = new Set(nums);
+    for (let n = nums[0]; n <= nums[nums.length - 1]; n++) {
+      if (present.has(n)) continue;
+      out.push({ parentId, customId: `${parentId}_CUSTOM_ID_${n}`, name: null, slot: n, guessed: true });
+    }
+  }
+  return out;
+}
+
+// Was a drop's reward already earned by this account?
+function dropEarned(d) {
+  if (!d) return false;
+  if (d.claimed) return true;
+  if (d.instanceId) return true; // a persisted instance id means it was granted
+  if (!earnedLoaded) return false;
+  const candidates = [d.reward, d.name].filter(Boolean).map(normalizeEarnedName);
+  for (const c of candidates) if (c && earnedItems.has(c)) return true;
+  // Team drops carry CUSTOM_ID_* item ids whose name mirrors the drop name.
+  for (const id of earnedItemIds) {
+    if (d.id && String(id).includes(String(d.id))) return true;
+  }
+  return false;
+}
+function campaignCollected(c) {
+  if (!c) return false;
+  if (c.drops?.length && c.drops.every(dropEarned)) return true;
+  return earnedCampaignIds.has(String(c.id)) && c.drops?.length && c.drops.every(dropEarned);
+}
+// A drop still needs work only when it is neither claimed nor already earned.
+const dropOpen = (d) => !!d && !dropEarned(d);
+
+async function fetchInventory() {
+  let camps = null, fromPersisted = false;
+  const r = await gqlQuery(`query { currentUser { inventory { dropCampaignsInProgress { ${INVENTORY_CAMPAIGN_FIELDS} } } } }`);
+  if (r?.__unauthorized) authFail('inventory');
+  if (r?.__rate_limited) return false;
+  camps = r?.data?.currentUser?.inventory?.dropCampaignsInProgress || null;
+  if (!camps) {
+    // Schema fallback: the rich query can fail if Twitch changes a field. Fall
+    // back to the persisted op so progress never blanks out entirely.
+    const p = await gqlPersisted(INVENTORY_HASH, 'Inventory', { fetchRewardCampaigns: true });
+    if (p?.__unauthorized) authFail('inventory');
+    camps = p?.data?.currentUser?.inventory?.dropCampaignsInProgress || null;
+    fromPersisted = true;
+  }
+  if (!camps) { if (r?.errors) console.error(C.dim('[inventory] ' + JSON.stringify(r.errors).slice(0, 200))); return false; }
+  const next = new Map();
+  for (const c of camps) next.set(c.id, normalizeCampaign(c, fromPersisted));
+  for (const [cid, camp] of next) {
+    const prev = inventory.get(cid);
+    if (!prev) continue;
+    for (const d of camp.drops) {
+      const p = prev.drops.find(x => x.id === d.id);
+      if (!p) continue;
+      if (d.current > p.current) {
+        gains.set(d.id, (gains.get(d.id) || 0) + (d.current - p.current));
+        logEvent(`+${d.current - p.current}m  ${d.name || shortId(d.id)}  ${p.current}m → ${d.current}m`);
+      }
+      if (!d.claimed && !p.claimed && d.required > 0 && d.current >= d.required && p.current < d.required) pendingClaim = true;
+      if (d.claimed && !p.claimed) logEvent(`${GLYPH.check} confirmed claimed  ${d.name || shortId(d.id)}`);
+    }
+  }
+  inventory = next;
+  return true;
+}
+
+// live check + slots
+// "Has work" = anything unclaimed that could still be progressed or claimed.
+function campaignHasWork(c) { return c.drops.some(d => dropOpen(d) && (d.required <= 0 || d.current < d.required)); }
+// "Needs watch" = there is real watch time left to earn. Pure sub-gates
+// (requiredSubs > 0 with no minutes) do NOT need a watch slot; spending one on
+// them was stealing a slot from a campaign that actually earns minutes.
+// Drops whose reward is already earned (per earnedDropRewards) are excluded, so
+// the scheduler never re-mines a reward the account already owns.
+function campaignNeedsWatch(c) {
+  return c.drops.some(d => dropOpen(d) && d.required > 0 && d.current < d.required);
+}
+// A campaign is collectable on a live channel when its game matches the
+// channel's live category and the channel is in the allowlist (or the campaign
+// has no allowlist at all → sitewide).
+function campaignGameMatches(c, chInfo) {
+  if (!chInfo) return true;
+  if (c.gameId && chInfo.gameId) return String(c.gameId) === String(chInfo.gameId);
+  if (c.game && chInfo.gameName) return c.game.toLowerCase() === chInfo.gameName.toLowerCase();
+  return true; // unknown → don't exclude
+}
+function campaignMatchesChannel(c, chInfo) {
+  if (!chInfo || !chInfo.live) return false;
+  if (campaignEnded(c)) return false;
+  if (!campaignHasWork(c)) return false;
+  if (!campaignGameMatches(c, chInfo)) return false;
+  if (c.allowEnabled && c.allowChannelIds && c.allowChannelIds.length) {
+    return c.allowChannelIds.map(String).includes(String(chInfo.id));
+  }
+  return true;
+}
+// Offline/manual channels: we can still know a campaign applies by allowlist
+// even when the channel isn't live (no live game to compare against).
+function campaignAllowlistIncludes(c, channelId) {
+  if (!c || !channelId) return false;
+  if (campaignEnded(c) || !campaignHasWork(c)) return false;
+  if (c.allowEnabled && c.allowChannelIds && c.allowChannelIds.length) {
+    return c.allowChannelIds.map(String).includes(String(channelId));
+  }
+  return false;
+}
+
+// Per-channel drop availability. A channel can carry a campaign while only
+// crediting some of its drops (team/streamer drops are the common case). When
+// the index knows who hosts a drop, require the channel to be one of them;
+// when it does not, answer true so the scheduler keeps its old behaviour.
+function channelHostsDrop(chInfo, drop, dropChannels, camp) {
+  if (!chInfo?.id || !drop?.id) return true;
+  // Explicit allowlist membership is authoritative: the channel hosts the
+  // campaign even if the live drop map has not seen it yet (e.g. a failover
+  // channel added between scans).
+  if (camp?.allowEnabled && (camp.allowChannelIds || []).map(String).includes(String(chInfo.id))) return true;
+  if (!dropChannels || !dropChannels.size) return true;
+  const hosts = dropChannels.get(String(drop.id));
+  if (!hosts || !hosts.size) return true;
+  return hosts.has(String(chInfo.id));
+}
+
+async function checkLive(logins) {
+  const valid = logins.filter(l => /^[a-zA-Z0-9_]{3,25}$/.test(l));
+  const out = new Map();
+  for (let i = 0; i < valid.length; i += BATCH_SIZE) {
+    const chunk = valid.slice(i, i + BATCH_SIZE);
+    const q = `query { ${chunk.map((l, j) => `u${j}: user(login: "${l}") { id login stream { id game { id displayName } } }`).join(' ')} }`;
+    const r = await gqlQuery(q);
+    if (r?.__unauthorized) authFail('live check');
+    if (r?.__rate_limited) break;
+    chunk.forEach((l, j) => {
+      const u = r?.data?.[`u${j}`];
+      if (!u) { out.set(l, null); return; }
+      out.set(l, { id: u.id, live: !!u.stream, streamId: u.stream?.id || null, gameId: u.stream?.game?.id || null, gameName: u.stream?.game?.displayName || null });
+    });
+  }
+  return out;
+}
+
+// Find live channels for a game. Used for sitewide campaigns (no allowlist).
+// The old follows query is dead on current Twitch GQL ("service error"), so we
+// discover channels from the game's live streams instead.
+async function liveLoginsForGame(gameId, gameName, limit = 20) {
+  const queries = [];
+  if (gameId) queries.push(`query { game(id: "${String(gameId).replace(/"/g, '')}") { streams(first: ${limit}) { edges { node { broadcaster { login } } } } } }`);
+  if (gameName) queries.push(`query { game(name: ${JSON.stringify(gameName)}) { streams(first: ${limit}) { edges { node { broadcaster { login } } } } } }`);
+  for (const q of queries) {
+    const r = await gqlQuery(q);
+    const edges = r?.data?.game?.streams?.edges || [];
+    if (edges.length) return edges.map(e => e?.node?.broadcaster?.login).filter(Boolean);
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// Game mode (--game <name>)
+//
+// Instead of pinning a channel, we index every drop campaign for a game and
+// who can earn it. Campaigns come from two places:
+//   1. currentUser.inventory.dropCampaignsInProgress — campaigns already started
+//   2. channel.viewerDropCampaigns — newly available campaigns, discovered by
+//      scanning the game's live directory
+// Each campaign carries its allowlist, so the union gives us the actionable
+// drop index plus the streamers that can earn it. We then keep exactly one
+// channel mined at a time and re-pick whenever a drop completes or the channel
+// goes offline.
+// ---------------------------------------------------------------------------
+const GAME_DISCOVERY_SIZE = 100;      // live channels scanned for channel-specific campaigns
+const GAME_DISCOVERY_CONCURRENCY = 5; // channel campaign queries in flight
+const GAME_DIRECTORY_SIZE = 100;      // live directory depth used for the index
+const GAME_SCAN_MS = 5 * 60000;       // full reindex cadence
+const GAME_PICK_MS = 30000;           // re-evaluate target/channel cadence
+
+const gameState = {
+  input: null, id: null, name: null,
+  campaigns: new Map(),   // campaignId -> normalized campaign
+  channels: new Map(),    // channelId -> { id, login, live, gameId, gameName, viewers }
+  // Channel-specific availability: not every channel hosting a campaign can
+  // earn every one of its drops. dropId -> Set(channelId) and the inverse let
+  // the scheduler pick a channel that hosts the next uncollected drop instead
+  // of one that merely shares the campaign. Empty means "unknown", which is
+  // treated as available so we never over-restrict.
+  dropChannels: new Map(),
+  channelDrops: new Map(),
+  lastScan: 0, current: null, liveDropId: null, pick: null, error: null,
+};
+const userByIdCache = new Map();
+
+function campaignInGame(c) {
+  if (!gameState.id) return false;
+  if (c.gameId) return String(c.gameId) === String(gameState.id);
+  if (c.game && gameState.name) return String(c.game).toLowerCase() === String(gameState.name).toLowerCase();
+  return false;
+}
+function campaignReadyToClaim(c) {
+  return c.drops.some(d => dropOpen(d) && d.required > 0 && d.current >= d.required);
+}
+function remainingWatchMins(c) {
+  return c.drops.reduce((m, d) => m + (dropOpen(d) && d.required > 0 && d.current < d.required ? d.required - d.current : 0), 0);
+}
+// The next drop that still needs work: earliest uncollected tier, else any
+// uncollected drop. Rewards already earned are skipped entirely.
+function nextDrop(camp) {
+  const un = camp.drops.filter(d => dropOpen(d) && d.required > 0 && d.current < d.required)
+    .sort((a, b) => a.required - b.required);
+  return un[0] || camp.drops.find(d => dropOpen(d)) || null;
+}
+// Ending soonest first; then the campaign with less work left.
+function campaignUrgency(a, b) {
+  const ea = a.endsAt ? Date.parse(a.endsAt) : Infinity;
+  const eb = b.endsAt ? Date.parse(b.endsAt) : Infinity;
+  const va = Number.isNaN(ea) ? Infinity : ea, vb = Number.isNaN(eb) ? Infinity : eb;
+  if (va !== vb) return va - vb;
+  const ra = remainingWatchMins(a), rb = remainingWatchMins(b);
+  if (ra !== rb) return ra - rb;
+  return String(a.name || a.id).localeCompare(String(b.name || b.id));
+}
+
+async function resolveGame(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+  // Numeric input is treated as a game id first, then as a name.
+  if (/^\d+$/.test(raw)) {
+    const r = await gqlQuery(`query { game(id: ${JSON.stringify(raw)}) { id displayName slug } }`);
+    if (r?.__unauthorized) authFail('game lookup');
+    const g = r?.data?.game;
+    if (g?.id) return g;
+  }
+  const names = [...new Set([
+    raw,
+    raw.replace(/[-_]+/g, ' '),
+    raw.replace(/\b[a-z]/g, ch => ch.toUpperCase()),
+  ])];
+  for (const name of names) {
+    const r = await gqlQuery(`query { game(name: ${JSON.stringify(name)}) { id displayName slug } }`);
+    if (r?.__unauthorized) authFail('game lookup');
+    const g = r?.data?.game;
+    if (g?.id) return g;
+  }
+  return null;
+}
+
+async function gameStreams(gameId, limit = GAME_DIRECTORY_SIZE) {
+  const r = await gqlQuery(`query { game(id: ${JSON.stringify(String(gameId))}) {
+    id displayName
+    streams(first: ${limit}) { edges { node { id viewersCount broadcaster { id login displayName } } } }
+  } }`);
+  if (r?.__unauthorized) authFail('game directory');
+  const edges = r?.data?.game?.streams?.edges || [];
+  return edges.map(e => e?.node).filter(n => n?.broadcaster?.login).map(n => ({
+    id: String(n.broadcaster.id),
+    login: n.broadcaster.login,
+    displayName: n.broadcaster.displayName || n.broadcaster.login,
+    viewers: n.viewersCount || 0,
+    live: true,
+    gameId: String(gameId),
+    gameName: gameState.name || null,
+  }));
+}
+
+// Resolve allowlist channel IDs (Twitch only exposes id + display name there)
+// into logins plus live state. Batched, and cached for the scan interval.
+async function checkUsersByIds(ids, maxAgeMs = GAME_SCAN_MS) {
+  const wanted = [...new Set((ids || []).map(String).filter(Boolean))];
+  const stale = wanted.filter(id => {
+    const c = userByIdCache.get(id);
+    return !c || Date.now() - c.checkedAt > maxAgeMs;
+  });
+  for (let i = 0; i < stale.length; i += BATCH_SIZE) {
+    const chunk = stale.slice(i, i + BATCH_SIZE);
+    const q = `query { ${chunk.map((id, j) => `u${j}: user(id: ${JSON.stringify(id)}) { id login displayName stream { id game { id displayName } } }`).join(' ')} }`;
+    const r = await gqlQuery(q);
+    if (r?.__unauthorized) authFail('allowlist channels');
+    if (r?.__rate_limited) break;
+    chunk.forEach((id, j) => {
+      const u = r?.data?.[`u${j}`];
+      if (!u?.login) { userByIdCache.set(id, { id, login: null, live: false, checkedAt: Date.now() }); return; }
+      userByIdCache.set(id, {
+        id: String(u.id), login: u.login, displayName: u.displayName,
+        live: !!u.stream,
+        gameId: u.stream?.game?.id ? String(u.stream.game.id) : null,
+        gameName: u.stream?.game?.displayName || null,
+        checkedAt: Date.now(),
+      });
+    });
+  }
+  const out = new Map();
+  for (const id of wanted) { const u = userByIdCache.get(id); if (u) out.set(id, u); }
+  return out;
+}
+
+// Merge a campaign from another source (inventory / channel) without losing
+// progress, claim instance IDs or allowlist entries.
+function mergeCampaignMap(map, camp) {
+  const prev = map.get(camp.id);
+  if (!prev) { map.set(camp.id, camp); return camp; }
+  const merged = { ...prev, ...camp };
+  merged.allowEnabled = !!(prev.allowEnabled || camp.allowEnabled);
+  merged.allowChannelIds = [...new Set([...(prev.allowChannelIds || []), ...(camp.allowChannelIds || [])].map(String))];
+  merged.allowChannels = [...new Set([...(prev.allowChannels || []), ...(camp.allowChannels || [])])];
+  merged.endsAt = prev.endsAt || camp.endsAt;
+  merged.gameId = prev.gameId || camp.gameId;
+  merged.game = prev.game || camp.game;
+  merged.drops = (camp.drops && camp.drops.length ? camp.drops : (prev.drops || [])).map(d => {
+    const p = (prev.drops || []).find(x => x.id === d.id);
+    if (!p) return d;
+    return {
+      ...p, ...d,
+      name: d.name || p.name,
+      reward: d.reward || p.reward,
+      current: Math.max(p.current || 0, d.current || 0),
+      claimed: !!(p.claimed || d.claimed),
+      instanceId: p.instanceId || d.instanceId,
+    };
+  });
+  map.set(camp.id, merged);
+  return merged;
+}
+
+// Drop campaigns Twitch has already settled. A fully claimed campaign leaves
+// inventory.dropCampaignsInProgress, but the in-memory game index used to keep
+// its last snapshot forever. That stale copy still looked "ready to claim", so
+// the scheduler answered "waiting to claim" on every tick and never advanced to
+// the next campaign. Inventory is authoritative for claims: once a campaign is
+// gone from it and no watchable reward remains, it is done.
+function pruneSettledGameCampaigns() {
+  for (const [id, c] of gameState.campaigns) {
+    if (inventory.has(id)) continue;
+    if (campaignNeedsWatch(c)) continue; // channel-only campaign still earning
+    if (c.drops.some(d => !dropEarned(d) && isSubOnly(d))) continue; // keep sub-locked rows visible
+    gameState.campaigns.delete(id);
+    if (debug) console.error(C.dim(`[game] settled ${c.name || shortId(id)} — left inventory`));
+  }
+  if (gameState.liveDropId && ![...gameState.campaigns.values()].some(c => c.drops.some(d => d.id === gameState.liveDropId))) {
+    gameState.liveDropId = null;
+  }
+}
+
+function syncGameCampaigns() {
+  for (const c of inventory.values()) if (campaignInGame(c)) mergeCampaignMap(gameState.campaigns, c);
+  pruneSettledGameCampaigns();
+}
+
+// Record that a live channel can earn this campaign's drops. Only allowlisted
+// (channel-specific) campaigns need an entry: sitewide campaigns are earnable
+// on every eligible stream, so leaving them unmapped is both smaller and
+// correct.
+function rememberCampaignAvailability(camp, chInfo) {
+  if (!camp || !chInfo?.id) return;
+  if (!camp.allowEnabled || !(camp.allowChannelIds || []).length) return;
+  for (const d of camp.drops || []) {
+    if (d.claimed) continue;
+    if (dropEarned(d)) continue; // reward already in the account's ledger
+    let hosts = gameState.dropChannels.get(String(d.id));
+    if (!hosts) gameState.dropChannels.set(String(d.id), hosts = new Set());
+    hosts.add(String(chInfo.id));
+    let drops = gameState.channelDrops.get(String(chInfo.id));
+    if (!drops) gameState.channelDrops.set(String(chInfo.id), drops = new Set());
+    drops.add(String(d.id));
+  }
+}
+
+// Rebuild drop -> live channels from the campaigns' own allowlists. This runs
+// after every scan so a channel that just went live (or a campaign that just
+// appeared) is immediately part of the index.
+function rebuildDropChannelIndex() {
+  gameState.dropChannels.clear();
+  gameState.channelDrops.clear();
+  for (const camp of gameState.campaigns.values()) {
+    if (campaignEnded(camp)) continue;
+    if (!camp.allowEnabled || !(camp.allowChannelIds || []).length) continue;
+    const allow = new Set((camp.allowChannelIds || []).map(String));
+    for (const ch of gameState.channels.values()) {
+      if (!ch.live || !allow.has(String(ch.id))) continue;
+      rememberCampaignAvailability(camp, ch);
+    }
+  }
+}
+
+function campaignsForChannel(info) {
+  if (!info || !info.live) return [];
+  return [...gameState.campaigns.values()]
+    .filter(c => !campaignEnded(c) && (campaignNeedsWatch(c) || campaignReadyToClaim(c)) &&
+      campaignMatchesChannel(c, info) &&
+      channelHostsDrop(info, nextDrop(c), gameState.dropChannels, c))
+    .sort((a, b) => {
+      const active = (c) => (gameState.liveDropId && c.drops.some(d => d.id === gameState.liveDropId) ? 1 : 0);
+      return active(b) - active(a) || campaignUrgency(a, b);
+    });
+}
+
+function liveChannelsFor(camp, dropChannels = gameState.dropChannels) {
+  const want = nextDrop(camp);
+  return [...gameState.channels.values()]
+    .filter(ch => ch.live && campaignMatchesChannel(camp, ch) && channelHostsDrop(ch, want, dropChannels, camp))
+    .sort((a, b) => (b.viewers || 0) - (a.viewers || 0) || String(a.login).localeCompare(String(b.login)));
+}
+
+function orderedGameCampaigns({ includeSubs = false } = {}) {
+  return [...gameState.campaigns.values()]
+    .filter(c => !campaignEnded(c))
+    .filter(c => (includeSubs ? campaignHasWork(c) : (campaignNeedsWatch(c) || campaignReadyToClaim(c))))
+    .sort(campaignUrgency);
+}
+
+// Pure selection logic (exported for tests): given campaigns + live channels,
+// decide which campaign/channel to mine next.
+function chooseGameChannel(campaigns, channels, currentLogin, liveDropId = null, suspectLogins = new Set(), dropChannels = null) {
+  const active = campaigns.filter(c => !campaignEnded(c));
+  const pending = active.filter(campaignNeedsWatch).sort(campaignUrgency);
+  const claimable = active.filter(c => !campaignNeedsWatch(c) && campaignReadyToClaim(c)).sort(campaignUrgency);
+  if (!pending.length) {
+    if (claimable.length) {
+      return { campaign: claimable[0], drop: nextDrop(claimable[0]), reason: 'waiting to claim', channels: [] };
+    }
+    const subOnly = active.filter(c => c.drops.some(d => dropOpen(d) && isSubOnly(d)));
+    if (subOnly.length) {
+      const names = subOnly.map(c => c.name || shortId(c.id)).filter(Boolean);
+      const label = names.length > 2 ? `${names.slice(0, 2).join(', ')} +${names.length - 2}` : names.join(', ');
+      return { reason: `only sub-only rewards remain${label ? ' · ' + label : ''}`, channels: [] };
+    }
+    return { reason: active.length ? 'all drops for this game are claimed' : 'no drops found for this game' };
+  }
+  const live = channels.filter(c => c.live && !suspectLogins.has(c.login));
+  // A channel only earns a campaign when it hosts that campaign's next
+  // uncollected drop, not merely when it shares the campaign.
+  const canEarn = (camp, ch) => campaignMatchesChannel(camp, ch) &&
+    channelHostsDrop(ch, nextDrop(camp), dropChannels, camp);
+
+  // Stay put while the current channel can still earn something. This is what
+  // keeps a multi-drop campaign on one stream instead of hopping every minute.
+  if (currentLogin) {
+    const cur = live.find(ch => ch.login === currentLogin);
+    if (cur) {
+      const earns = pending.filter(c => canEarn(c, cur));
+      if (earns.length) {
+        const liveCamp = liveDropId ? earns.find(c => c.drops.some(d => d.id === liveDropId)) : null;
+        const camp = liveCamp || earns[0];
+        return { campaign: camp, drop: nextDrop(camp), channel: cur, channels: [cur], stay: true };
+      }
+    }
+  }
+
+  // Otherwise take the most urgent campaign that has a live eligible channel.
+  for (const camp of pending) {
+    const eligible = live.filter(ch => canEarn(camp, ch));
+    if (!eligible.length) continue;
+    const scored = eligible.map(ch => ({
+      ch,
+      coverage: pending.reduce((n, c) => n + (canEarn(c, ch) ? 1 : 0), 0),
+    })).sort((a, b) =>
+      b.coverage - a.coverage ||
+      (b.ch.viewers || 0) - (a.ch.viewers || 0) ||
+      String(a.ch.login).localeCompare(String(b.ch.login)));
+    return { campaign: camp, drop: nextDrop(camp), channel: scored[0].ch, channels: eligible, coverage: scored[0].coverage };
+  }
+
+  // No watchable drop has a live channel right now; report claimable work if
+  // there is any so the next poll can finish it.
+  if (claimable.length) {
+    return { campaign: claimable[0], drop: nextDrop(claimable[0]), reason: 'waiting to claim', channels: [] };
+  }
+  return { reason: 'no eligible channel is live for the remaining drops' };
+}
+
+function pickGameTarget() {
+  // Streams that just failed to serve chunks are treated as offline for a
+  // short cooldown, so a stalled-but-"live" stream cannot pin the miner.
+  const suspect = new Set([...watch.values()]
+    .filter(s => (s.watchFailures || 0) >= 2 && Date.now() - (s.failedAt || 0) < 120000)
+    .map(s => s.login));
+  const pick = chooseGameChannel([...gameState.campaigns.values()], [...gameState.channels.values()], gameState.current, gameState.liveDropId, suspect, gameState.dropChannels);
+  gameState.pick = pick;
+  return pick;
+}
+
+async function scanGame() {
+  gameState.error = null;
+  if (!gameState.id) {
+    const g = await resolveGame(gameArg);
+    if (!g) {
+      gameState.error = `game "${gameArg}" not found on Twitch`;
+      gameState.lastScan = Date.now() - (GAME_SCAN_MS - 60000);
+      return false;
+    }
+    gameState.id = String(g.id);
+    gameState.name = g.displayName || String(gameArg);
+    gameState.input = gameArg;
+  }
+  await refreshEarned(true);
+  await fetchInventory();
+  syncGameCampaigns();
+
+  const dir = await gameStreams(gameState.id, GAME_DISCOVERY_SIZE);
+  const channels = new Map();
+  for (const ch of dir) channels.set(String(ch.id), ch);
+
+  const allowIds = new Set();
+  for (const c of gameState.campaigns.values()) for (const id of c.allowChannelIds || []) allowIds.add(String(id));
+  const resolved = await checkUsersByIds([...allowIds]);
+  for (const u of resolved.values()) {
+    if (!u?.login || !u.live) continue;
+    if (u.gameId && String(u.gameId) !== String(gameState.id)) continue;
+    channels.set(String(u.id), { ...u, live: true });
+  }
+
+  // Query campaigns on every live channel for this game, not just the top few.
+  // A team/streamer drop can be hosted by one channel deep in the directory,
+  // so limiting the scan to the top 12 silently missed it.
+  const toQuery = [];
+  for (const ch of dir) toQuery.push(ch);
+  for (const u of resolved.values()) if (u?.login && u.live) toQuery.push(u);
+  const seen = new Set();
+  const queued = [];
+  for (const ch of toQuery) {
+    if (!ch?.login || seen.has(String(ch.id))) continue;
+    seen.add(String(ch.id));
+    queued.push(ch);
+  }
+  for (let i = 0; i < queued.length; i += GAME_DISCOVERY_CONCURRENCY) {
+    const batch = queued.slice(i, i + GAME_DISCOVERY_CONCURRENCY);
+    await Promise.all(batch.map(async (ch) => {
+      try {
+        const camps = await fetchChannelDrops(ch.login, { id: String(ch.id), live: true, gameId: gameState.id, gameName: gameState.name });
+        for (const c of camps || []) if (campaignInGame(c)) mergeCampaignMap(gameState.campaigns, c);
+      } catch {}
+    }));
+  }
+
+  // One expansion round: newly discovered allowlists can add live team channels.
+  const extraIds = [];
+  for (const c of gameState.campaigns.values()) {
+    for (const id of c.allowChannelIds || []) if (!channels.has(String(id)) && !seen.has(String(id))) extraIds.push(String(id));
+  }
+  if (extraIds.length) {
+    const extra = await checkUsersByIds(extraIds);
+    for (const u of extra.values()) {
+      if (!u?.login || !u.live) continue;
+      if (u.gameId && String(u.gameId) !== String(gameState.id)) continue;
+      if (seen.has(String(u.id))) continue;
+      seen.add(String(u.id));
+      channels.set(String(u.id), { ...u, live: true });
+      try {
+        const camps = await fetchChannelDrops(u.login, { id: String(u.id), live: true, gameId: gameState.id, gameName: gameState.name });
+        for (const c of camps || []) if (campaignInGame(c)) mergeCampaignMap(gameState.campaigns, c);
+      } catch {}
+    }
+  }
+
+  // Rebuild the live-channel index for this game.
+  const next = new Map();
+  for (const u of userByIdCache.values()) {
+    if (!u?.login || !u.live) continue;
+    if (u.gameId && String(u.gameId) !== String(gameState.id)) continue;
+    next.set(String(u.id), { ...u, live: true, gameId: gameState.id, gameName: gameState.name });
+  }
+  for (const ch of channels.values()) {
+    if (!ch?.login || !ch.live) continue;
+    if (ch.gameId && String(ch.gameId) !== String(gameState.id)) continue;
+    next.set(String(ch.id), { ...ch, live: true, gameId: gameState.id, gameName: gameState.name });
+  }
+  gameState.channels = next;
+  rebuildDropChannelIndex();
+  for (const [id, c] of gameState.campaigns) if (campaignEnded(c)) gameState.campaigns.delete(id);
+  gameState.lastScan = Date.now();
+
+  if (debug) {
+    const live = [...gameState.channels.values()].filter(c => c.live);
+    console.error(C.dim(`[game] ${gameState.name} · ${gameState.campaigns.size} campaigns · ${live.length} live channels`));
+    for (const c of orderedGameCampaigns({ includeSubs: true })) {
+      const names = liveChannelsFor(c).slice(0, 6).map(x => x.login).join(', ') || 'none live';
+      const shown = campaignNeedsWatch(c) ? '▶' : '·';
+      console.error(C.dim(`[game]   ${shown} ${c.name || shortId(c.id)} [${c.game}/${c.gameId}] — ${names}`));
+    }
+  }
+  return true;
+}
+
+async function applyGameSlot(pick) {
+  const login = pick.channel.login;
+  const info = { id: String(pick.channel.id), live: true, gameId: gameState.id, gameName: gameState.name };
+  for (const key of [...watch.keys()]) if (key !== login) watch.delete(key);
+  const st = watch.get(login) || { login, watchedThisSession: 0 };
+  if (st.channelId && String(st.channelId) !== info.id) { st.mining = false; st.chunks = 0; }
+  st.live = true;
+  st.channelId = info.id;
+  st.gameId = info.gameId;
+  st.gameName = info.gameName;
+  st.channelCampaigns = campaignsForChannel(info);
+  watch.set(login, st);
+  if (gameState.current !== login) {
+    logEvent(`${GLYPH.arrow} ${login}${pick.campaign ? C.dim('  ·  ' + (pick.campaign.name || shortId(pick.campaign.id))) : ''}`);
+  }
+  gameState.current = login;
+  statusLine = `mining ${login}`;
+}
+
+// One game-mode evaluation: keep the index fresh, validate the current stream,
+// then pick the next campaign/channel when needed.
+async function gameTick() {
+  try {
+    if (Date.now() - gameState.lastScan >= GAME_SCAN_MS) {
+      const ok = await scanGame();
+      if (!ok) { statusLine = gameState.error || 'index unavailable'; return; }
+    } else {
+      syncGameCampaigns();
+    }
+
+    const cur = [...watch.values()][0];
+    if (cur) {
+      const lives = await checkLive([cur.login]);
+      const info = lives.get(cur.login);
+      const stillLive = !!(info && info.live);
+      const stillGame = stillLive && (!info.gameId || String(info.gameId) === String(gameState.id));
+      cur.live = stillLive;
+      if (info) { cur.channelId = info.id; cur.gameId = info.gameId; cur.gameName = info.gameName; }
+      if (!stillLive || !stillGame) {
+        logEvent(`${GLYPH.arrow} ${cur.login} ${stillLive ? 'left ' + gameState.name : 'went offline'} — re-picking`);
+        // Drop the stale index entry too, otherwise the very next pick can
+        // choose the same channel again from the 5-minute-old scan snapshot.
+        if (cur.channelId) {
+          const key = String(cur.channelId);
+          const ch = gameState.channels.get(key);
+          if (ch) gameState.channels.set(key, { ...ch, live: false });
+        }
+        for (const key of [...watch.keys()]) watch.delete(key);
+        gameState.current = null;
+      } else {
+        const chInfo = {
+          id: String(cur.channelId), login: cur.login, live: true,
+          gameId: gameState.id, gameName: gameState.name,
+          viewers: gameState.channels.get(String(cur.channelId))?.viewers || 0,
+        };
+        gameState.channels.set(String(cur.channelId), chInfo);
+        for (const c of gameState.campaigns.values()) {
+          if (campaignMatchesChannel(c, chInfo)) rememberCampaignAvailability(c, chInfo);
+        }
+      }
+    }
+
+    const pick = pickGameTarget();
+    if (!pick.channel) {
+      statusLine = pick.reason || 'waiting';
+      if (pick.reason !== 'waiting to claim') {
+        for (const key of [...watch.keys()]) watch.delete(key);
+        gameState.current = null;
+      }
+    } else {
+      await applyGameSlot(pick);
+    }
+    if (debug) {
+      const where = pick.channel ? `${pick.channel.login} ← ${pick.campaign?.name || '?'}${pick.coverage ? ` (covers ${pick.coverage})` : ''}` : pick.reason;
+      console.error(C.dim(`[game] pick: ${where}`));
+    }
+  } catch (e) {
+    gameState.error = e.message;
+    // Retry a failed scan in a minute, not on every tick.
+    gameState.lastScan = Date.now() - (GAME_SCAN_MS - 60000);
+    statusLine = 'game index error';
+    if (debug) console.error(C.red('[game] ' + e.message));
+  }
+}
+
+async function pickWatchSlots() {
+  const working = [...inventory.values()].filter(campaignNeedsWatch);
+  if (!working.length) return { slots: [], reason: 'no campaign has watch time left' };
+  // Collect campaign targets: for allowlisted campaigns use the allowlist
+  // channels; for sitewide campaigns find live channels playing that game.
+  let candidateSet = new Set();
+  for (const c of working) {
+    if (c.allowChannels.length > 0) {
+      for (const l of c.allowChannels) candidateSet.add(l);
+    }
+  }
+  if (channelList) {
+    // MANUAL mode: watch ONLY the specified channels. Allow-lists must not
+    // leak extra channels in here.
+    candidateSet = new Set(channelList.split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+  } else {
+    // Sitewide campaigns: discover live channels for each game.
+    for (const c of working) {
+      if (c.allowChannels && c.allowChannels.length) continue;
+      const logins = await liveLoginsForGame(c.gameId, c.game);
+      for (const l of logins) candidateSet.add(l);
+    }
+  }
+  const candidates = [...candidateSet].slice(0, MAX_CANDIDATES);
+  if (!candidates.length) return { slots: [], reason: 'campaigns have no allowed channels and no live channels found' };
+  const live = await checkLive(candidates);
+  const manualMode = !!channelList;
+  const remainingWatch = (c) => c.drops.reduce((mm, d) => mm + (dropOpen(d) && d.required > 0 ? Math.max(0, d.required - d.current) : 0), 0);
+  const eligible = [];
+  for (const [login, info] of live) {
+    if (!info || !info.live) continue;
+    const matching = working.filter(c => campaignMatchesChannel(c, info));
+    if (!manualMode && !matching.length) continue; // auto: only channels that earn something
+    const remaining = matching.reduce((m, c) => m + remainingWatch(c), 0);
+    eligible.push({ login, info, remaining, matching });
+  }
+  eligible.sort((a, b) => a.remaining - b.remaining);
+
+  // Pick slots so each campaign is covered by at most one channel first, then
+  // fill any leftover slots. Without this, two channels for the SAME campaign
+  // (e.g. hjune + jdxl) both consume slots while another campaign gets none.
+  const selected = [];
+  const covered = new Set();
+  for (const e of eligible) {
+    if (selected.length >= MAX_WATCH_SLOTS) break;
+    const addsNew = e.matching.some(c => !covered.has(c.id));
+    if (!addsNew) continue;
+    selected.push(e);
+    for (const c of e.matching) covered.add(c.id);
+  }
+  if (selected.length < MAX_WATCH_SLOTS) {
+    for (const e of eligible) {
+      if (selected.length >= MAX_WATCH_SLOTS) break;
+      if (!selected.includes(e)) selected.push(e);
+    }
+  }
+  return { slots: selected, reason: selected.length ? null : 'no live channel matches' };
+}
+
+// browser engine
+const browserMgr = { chrome: null, ownsChrome: false, ws: null, port: BROWSER_PORT, reqId: 0, pending: new Map(), tabs: new Map(), ready: false };
+
+function chromeBinary() {
+  for (const p of CHROME_CANDIDATES) { try { if (fs.existsSync(p)) return p; } catch {} }
+  return null;
+}
+
+function onBrowserExit() {
+  browserMgr.ready = false;
+  browserMgr.tabs.clear();
+  if (browserMgr.ownsChrome) { try { fs.unlinkSync(BROWSER_PORT_FILE); } catch {} }
+}
+
+async function connectBrowserWs(ver) {
+  browserMgr.ws = new WebSocket(ver.webSocketDebuggerUrl, { maxPayload: 512 * 1024 * 1024 });
+  await new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('ws connect timeout')), 15000);
+    browserMgr.ws.on('open', () => { clearTimeout(t); res(); });
+    browserMgr.ws.on('error', (e) => { clearTimeout(t); rej(e); });
+  });
+  browserMgr.ws.on('message', (d) => {
+    const msg = JSON.parse(d);
+    if (msg.id && browserMgr.pending.has(msg.id)) { browserMgr.pending.get(msg.id)(msg); browserMgr.pending.delete(msg.id); }
+  });
+  browserMgr.ws.on('error', (e) => { console.error(C.dim('[browser] ws error: ' + e.message)); });
+  browserMgr.ws.on('close', () => {
+    if (browserMgr.ownsChrome) {
+      onBrowserExit();
+      console.log('\n' + C.yellow('browser window closed - exiting'));
+      releasePidLock();
+      process.exit(0);
+    }
+    browserMgr.ready = false;
+  });
+  browserMgr.ready = true;
+}
+
+function browserSend(method, params, sessionId) {
+  return new Promise((resolve, reject) => {
+    if (!browserMgr.ws || browserMgr.ws.readyState !== 1) { reject(new Error('browser ws not connected')); return; }
+    const id = ++browserMgr.reqId;
+    const payload = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    const timer = setTimeout(() => { browserMgr.pending.delete(id); reject(new Error('cdp timeout: ' + method)); }, 15000);
+    browserMgr.pending.set(id, (msg) => { clearTimeout(timer); msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result); });
+    try { browserMgr.ws.send(JSON.stringify(payload)); } catch (e) { clearTimeout(timer); browserMgr.pending.delete(id); reject(e); }
+  });
+}
+
+async function browserStart() {
+  if (browserMgr.ready) return true;
+  if (!WebSocket) { console.error(C.red('[browser] ws missing')); return false; }
+  const bin = chromeBinary();
+  if (!bin) { console.error(C.red('[browser] no Chrome')); return false; }
+  try {
+    const savedPort = parseInt(fs.readFileSync(BROWSER_PORT_FILE, 'utf8').trim(), 10);
+    if (savedPort) {
+      const ver = await (await fetch(`http://127.0.0.1:${savedPort}/json/version`, { signal: AbortSignal.timeout(3000) })).json();
+      browserMgr.port = savedPort;
+      browserMgr.ownsChrome = false;
+      await connectBrowserWs(ver);
+      return true;
+    }
+  } catch {}
+  browserMgr.chrome = spawn(bin, [
+    `--remote-debugging-port=${BROWSER_PORT}`,
+    `--user-data-dir=${CHROME_PROFILE}`,
+    '--window-position=-32000,-32000',
+    '--window-size=1280,900',
+    '--no-first-run', '--no-default-browser-check',
+    '--autoplay-policy=no-user-gesture-required', '--mute-audio',
+    '--disable-blink-features=AutomationControlled',
+    '--disable-features=CalculateNativeWinOcclusion',
+    'about:blank',
+  ], { stdio: 'ignore' });
+  browserMgr.ownsChrome = true;
+  browserMgr.chrome.on('exit', onBrowserExit);
+  let ver = null;
+  for (let i = 0; i < 15 && !ver; i++) {
+    await sleep(1000);
+    try { ver = await (await fetch(`http://127.0.0.1:${BROWSER_PORT}/json/version`, { signal: AbortSignal.timeout(3000) })).json(); } catch {}
+  }
+  if (!ver) { console.error(C.red('[browser] Chrome CDP never came up')); return false; }
+  fs.writeFileSync(BROWSER_PORT_FILE, String(BROWSER_PORT), 'utf8');
+  await connectBrowserWs(ver);
+  return true;
+}
+
+async function browserWatch(login) {
+  if (browserMgr.tabs.has(login)) return true;
+  try {
+    const res = await browserSend('Target.createTarget', { url: `${TWITCH_ORIGIN}/${login}` });
+    const targetId = res?.targetId;
+    if (!targetId) throw new Error('no targetId');
+    browserMgr.tabs.set(login, targetId);
+    return true;
+  } catch (e) { console.error(C.red(`[browser] watch ${login}: ${e.message}`)); return false; }
+}
+
+async function browserUnwatch(login) {
+  const targetId = browserMgr.tabs.get(login);
+  if (!targetId) return;
+  browserMgr.tabs.delete(login);
+  try { await browserSend('Target.closeTarget', { targetId }); } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// API-only watching
+//
+// Twitch credits drop minutes from the player's playlist traffic. We reproduce
+// that without a browser: fetch the playback token, read the HLS master and
+// media playlists, then HEAD every chunk. The media server counts the requests
+// as viewing. This is the same approach proven by TwitchDropsMiner.
+// ---------------------------------------------------------------------------
+async function playbackToken(login) {
+  const r = await gqlPersisted(PLAYBACK_HASH, 'PlaybackAccessToken', {
+    isLive: true, isVod: false, login, platform: 'web', playerType: 'site', vodID: '',
+  });
+  if (r?.__unauthorized) authFail('playback token');
+  const t = r?.data?.streamPlaybackAccessToken;
+  if (!t?.value || !t?.signature) throw new Error('stream offline or playback token unavailable');
+  return t;
+}
+
+async function watchPass(login) {
+  const tok = await playbackToken(login);
+  const usher = `https://usher.ttvnw.net/api/channel/hls/${encodeURIComponent(login)}.m3u8`
+    + `?sig=${encodeURIComponent(tok.signature)}&token=${encodeURIComponent(tok.value)}`;
+  const master = await fetch(usher, {
+    headers: { 'User-Agent': USER_AGENT, 'Accept': '*/*' },
+    signal: AbortSignal.timeout(20000),
+  });
+  const masterText = await master.text();
+  if (master.status >= 400) throw new Error(`playlist HTTP ${master.status}`);
+  const mediaUrl = masterText.split('\n').map(s => s.trim()).filter(l => l.startsWith('http')).pop();
+  if (!mediaUrl) throw new Error('stream offline or no playlist');
+
+  const media = await fetch(mediaUrl, {
+    headers: { 'User-Agent': USER_AGENT, 'Connection': 'close' },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (media.status >= 400) throw new Error(`media playlist HTTP ${media.status}`);
+  const chunks = (await media.text()).split('\n').map(s => s.trim()).filter(l => l.startsWith('http'));
+  if (!chunks.length) throw new Error('no chunks in playlist');
+
+  let ok = 0;
+  for (const url of chunks) {
+    try {
+      const res = await fetch(url, {
+        method: 'HEAD',
+        headers: { 'User-Agent': USER_AGENT, 'Connection': 'close' },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (res.ok) ok++;
+    } catch {}
+  }
+  if (!ok) throw new Error('stream chunks unreachable');
+  return { chunks: chunks.length, ok };
+}
+
+// Pull the exact live drop progress for whatever the account is currently
+// earning. This keeps the bar honest between slower inventory polls.
+async function refreshDropProgress() {
+  for (const st of watch.values()) {
+    if (!st.live || !st.channelId) continue;
+    let r;
+    try {
+      r = await gqlPersisted(CURRENT_DROP_HASH, 'DropCurrentSessionContext', {
+        channelID: String(st.channelId), channelLogin: '',
+      });
+    } catch { continue; }
+    const d = r?.data?.currentUser?.dropCurrentSession;
+    if (!d?.dropID || typeof d.currentMinutesWatched !== 'number') continue;
+    if (gameMode) gameState.liveDropId = d.dropID;
+    for (const camp of inventory.values()) {
+      const drop = camp.drops.find(x => x.id === d.dropID);
+      if (!drop) continue;
+      if (d.currentMinutesWatched > (drop.current || 0)) {
+        const delta = d.currentMinutesWatched - (drop.current || 0);
+        gains.set(drop.id, (gains.get(drop.id) || 0) + delta);
+        logEvent(`+${delta}m  ${drop.name || shortId(drop.id)}  ${drop.current}m → ${d.currentMinutesWatched}m`);
+        drop.current = d.currentMinutesWatched;
+      }
+      if (d.requiredMinutesWatched) drop.required = d.requiredMinutesWatched;
+    }
+    for (const c of (st.channelCampaigns || [])) {
+      const drop = c.drops.find(x => x.id === d.dropID);
+      if (!drop) continue;
+      drop.current = Math.max(drop.current || 0, d.currentMinutesWatched);
+      if (d.requiredMinutesWatched) drop.required = d.requiredMinutesWatched;
+    }
+  }
+}
+
+// Update the watch map from the chosen slots. No browser is launched.
+async function applyWatchSlots(slots) {
+  const desired = new Set(slots.map(s => s.login));
+  for (const login of [...watch.keys()]) {
+    if (!desired.has(login) && !channelList) watch.delete(login);
+  }
+  for (const s of slots) {
+    const st = watch.get(s.login) || { login: s.login, watchedThisSession: 0 };
+    st.live = true;
+    st.gameName = s.info.gameName;
+    st.gameId = s.info.gameId;
+    st.channelId = s.info.id;
+    if (!st.channelCampaigns) {
+      try { st.channelCampaigns = await fetchChannelDrops(s.login, s.info); }
+      catch { st.channelCampaigns = null; }
+    }
+    watch.set(s.login, st);
+  }
+}
+
+function browserShutdown() {
+  try { if (browserMgr.chrome) browserMgr.chrome.kill(); } catch {}
+}
+
+// claims
+function openInventoryWindow() {
+  try {
+    const { exec } = require('node:child_process');
+    exec('explorer.exe "https://www.twitch.tv/drops/inventory"', { stdio: 'ignore' });
+  } catch {}
+}
+
+async function isDropStillUnclaimed(dropInstanceId) {
+  const r = await gqlPersisted(INVENTORY_HASH, 'Inventory', { fetchRewardCampaigns: true });
+  const camps = r?.data?.currentUser?.inventory?.dropCampaignsInProgress || [];
+  for (const c of camps) for (const d of c.timeBasedDrops || []) {
+    if (d.self?.dropInstanceID === dropInstanceId) return !d.self?.isClaimed;
+  }
+  return false;
+}
+
+async function claimDrop(dropInstanceId) {
+  const variables = { input: { dropInstanceID: dropInstanceId } };
+  // TV client first: bypasses the Kasada integrity gate entirely
+  const tvToken = loadTvToken();
+  if (tvToken) {
+    const tvHeaders = {
+      'Client-Id': TV_CLIENT_ID,
+      'Authorization': `OAuth ${tvToken}`,
+      'X-Device-Id': clientId_fp.deviceId,
+      'User-Agent': TV_UA,
+    };
+    const ptv = await gqlPersisted(CLAIM_DROP_HASH, 'DropsPage_ClaimDropRewards', variables, tvHeaders);
+    if (ptv?.data?.claimDropRewards) return { ok: true, via: 'tv-client', status: ptv.data.claimDropRewards.status };
+    const tvErr = ptv?.errors ? ptv.errors.map(e => e.message).join('; ') : null;
+    if (!tvErr || !/integrity|unauthorized/i.test(tvErr)) {
+      return { ok: false, error: tvErr || 'tv claim failed' };
+    }
+    // integrity/auth error on tv path -> fall through to legacy
+  }
+  const integrityToken = await ensureIntegrity();
+  const claimHeaders = { 'X-Device-Id': clientId_fp.deviceId };
+  if (integrityToken) claimHeaders['Client-Integrity'] = integrityToken;
+  const pr = await gqlPersisted(CLAIM_DROP_HASH, 'DropsPage_ClaimDropRewards', variables, claimHeaders);
+  if (pr?.data?.claimDropRewards) return { ok: true, via: 'persisted+integrity', status: pr.data.claimDropRewards.status };
+  const ah = await gqlQuery('mutation($input: ClaimDropRewardsInput!) { claimDropRewards(input: $input) { status } }', variables, claimHeaders);
+  if (ah?.data?.claimDropRewards) return { ok: true, via: 'ad-hoc+integrity', status: ah.data.claimDropRewards.status };
+  const err = pr?.errors ? pr.errors.map(e => e.message).join('; ') : 'claim failed';
+  return { ok: false, error: err };
+}
+
+async function tryClaim(campId, drop, phase) {
+  if (drop.claimed) return false;
+  const backoffUntil = claimBackoff.get(drop.id) || 0;
+  if (backoffUntil > Date.now()) return false;
+  let instanceId = drop.instanceId;
+  if (!instanceId && drop.current >= drop.required) {
+    await fetchInventory();
+    instanceId = inventory.get(campId)?.drops.find(x => x.id === drop.id)?.instanceId || null;
+  }
+  if (!instanceId) return false;
+  claimLog('attempt ' + drop.name + ' via ' + phase);
+  const res = await claimDrop(instanceId);
+  if (res.ok) {
+    drop.claimed = true;
+    // Mirror the claim into the game index immediately. Without this the
+    // scheduler kept seeing the completed drop and pinned the finished stream
+    // until the next inventory sync (or forever, before pruning existed).
+    const gc = gameState.campaigns.get(campId);
+    if (gc) {
+      for (const d of gc.drops) if (d.id === drop.id) d.claimed = true;
+      if (gc.drops.every(d => d.claimed)) gameState.campaigns.delete(campId);
+    }
+    claimLog('CLAIMED ' + drop.name);
+    logEvent(`${GLYPH.check} CLAIMED  ${drop.name || shortId(drop.id)}  ${C.dim(`(${drop.reward || campId})`)}`);
+    await fetchInventory();
+    return true;
+  }
+  claimBackoff.set(drop.id, Date.now() + CLAIM_RETRY_MS);
+  claimLog('FAILED ' + drop.name + ': ' + res.error);
+  logEvent(`${GLYPH.cross} claim failed  ${drop.name || shortId(drop.id)}  ${C.dim(res.error)}`);
+  const ready = drop.required <= 0 || drop.current >= drop.required;
+  if (ready && !isSubOnly(drop)) {
+    const last = claimPrompted.get(drop.id) || 0;
+    if (Date.now() - last > REPROMPT_MS) {
+      claimPrompted.set(drop.id, Date.now());
+      openInventoryWindow();
+      logEvent(`${C.cyan('→')} opened inventory - click Claim for ${drop.name || shortId(drop.id)}`);
+    }
+  }
+  return false;
+}
+
+async function claimPass() {
+  let claimed = 0;
+  // Inventory is authoritative, but a reward revealed on a channel (for example
+  // a subscriber-gated 0-minute drop the account just unlocked) can carry a real
+  // dropInstanceID without ever showing up in dropCampaignsInProgress. Walk the
+  // game index for anything inventory doesn't already cover.
+  const sources = [...inventory.values()];
+  if (gameMode) for (const c of gameState.campaigns.values()) if (!inventory.has(c.id)) sources.push(c);
+  for (const camp of sources) {
+    for (const drop of camp.drops) {
+      if (drop.claimed) continue;
+      if (drop.required <= 0 || drop.current >= drop.required) {
+        if (await tryClaim(camp.id, drop, 'tier-walk')) { claimed++; break; }
+      }
+    }
+  }
+  return claimed;
+}
+
+// dashboard
+function truncate(s, n) {
+  const plain = s.replace(/\x1b\[[0-9;]*m/g, '');
+  if (plain.length <= n) return s;
+  return s.slice(0, s.length - (plain.length - n) + 1) + '…';
+}
+const w = () => (process.stdout.columns || 80);
+
+function termWidth() { return Math.max(56, Math.min(w(), 96)); }
+const stripAnsi = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, '');
+
+// Truncate to a visible character count while keeping ANSI color sequences.
+function truncateAnsi(s, max) {
+  let vis = 0, out = '';
+  const str = String(s);
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === '\x1b') {
+      const m = str.slice(i).match(/^\x1b\[[0-9;]*m/);
+      if (m) { out += m[0]; i += m[0].length - 1; continue; }
+    }
+    if (vis >= max) break;
+    out += str[i]; vis++;
+  }
+  return out;
+}
+
+// Left/right aligned line that never exceeds the terminal width.
+function lineLR(left, right) {
+  const gap = Math.max(2, termWidth() - 2 - stripAnsi(left).length - stripAnsi(right).length);
+  return left + ' '.repeat(gap) + right;
+}
+
+function rule(label) {
+  const width = termWidth();
+  const head = label ? `  ${label} ` : '  ';
+  return C.dim(head + '─'.repeat(Math.max(0, width - stripAnsi(head).length)));
+}
+
+function humanMins(m) {
+  m = Math.max(0, Math.round(m));
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return r ? `${h}h ${r}m` : `${h}h`;
+}
+
+function progressBar(cur, req, width) {
+  const pct = req > 0 ? Math.max(0, Math.min(100, Math.round((cur / req) * 100))) : (cur > 0 ? 100 : 0);
+  const filled = req > 0 ? Math.max(0, Math.min(width, Math.round((width * pct) / 100))) : 0;
+  return { pct, bar: C.cyan('█'.repeat(filled)) + C.dim('░'.repeat(width - filled)) };
+}
+
+function activeDrop(camp) {
+  return camp.drops.find(d => dropOpen(d) && d.required > 0)
+    || camp.drops.find(d => dropOpen(d))
+    || null;
+}
+
+const isSubOnly = (d) => d && d.required <= 0 && d.requiredSubs > 0;
+
+// Human reason a campaign isn't being collected.
+function campaignIdleReason(camp, watchRows) {
+  const allowed = camp.allowChannelIds || [];
+  if (camp.allowEnabled && allowed.length) return 'allowlisted channels only';
+  const games = new Set(watchRows.filter(s => s.live && s.gameName).map(s => s.gameName.toLowerCase()));
+  if (camp.game && !games.has(camp.game.toLowerCase())) {
+    const g = camp.game.length > 18 ? camp.game.slice(0, 17) + '…' : camp.game;
+    return `not watching ${g}`;
+  }
+  return 'not active on this stream';
+}
+
+// A campaign inside the MINING block: name + minutes, then a prominent bar.
+function renderMiningCampaign(camp, indent, barW) {
+  const lines = [];
+  const d = activeDrop(camp);
+  if (!d) return lines;
+  const name = indent + C.bold(truncate(String(camp.name || shortId(camp.id)), 34));
+
+  if (isSubOnly(d)) {
+    lines.push(lineLR(name, C.yellow('sub-only reward')));
+    return lines;
+  }
+
+  lines.push(lineLR(name, C.dim(`${d.current} / ${d.required} min`)));
+  const { pct, bar } = progressBar(d.current, d.required, barW);
+  const rem = Math.max(0, d.required - d.current);
+  const eta = rem > 0 ? C.dim(`≈${humanMins(rem)} left`) : C.yellow('ready to claim');
+  const gain = gains.get(d.id) || 0;
+  lines.push(`${indent}${bar} ${C.bold(String(pct).padStart(3) + '%')}  ${eta}${gain > 0 ? C.green(`  +${gain}m`) : ''}`);
+
+  if (camp.drops.length > 1) {
+    const tier = camp.drops.indexOf(d) + 1;
+    lines.push(indent + C.dim(`tier ${tier} of ${camp.drops.length}`));
+  }
+  if (d.reward && d.reward !== d.name) lines.push(indent + C.dim('reward · ') + truncate(d.reward, 40));
+  return lines;
+}
+
+// Game-mode dashboard: the goal is the game, not the channel. Everything the
+// game offers is listed as a roadmap; the top block is the stream we're on now.
+function renderGameDashboard() {
+  const out = [];
+  const mins = Math.floor((Date.now() - startedAt) / 60000);
+  const earned = [...gains.values()].reduce((a, b) => a + b, 0);
+  const meta = [
+    accountLogin && C.dim(accountLogin),
+    earned > 0 && C.green(`+${earned}m`),
+    C.dim(`v${VERSION}`),
+    C.dim(`up ${humanMins(mins)}`),
+  ].filter(Boolean).join(C.dim('  ·  '));
+  out.push('');
+  out.push(lineLR(`  ${C.magenta(C.bold('⛏  PURPLE PICKAXE'))}`, meta));
+  out.push(rule());
+
+  const camps = orderedGameCampaigns({ includeSubs: true });
+  const watchable = camps.filter(campaignNeedsWatch);
+  const claimable = camps.filter(c => !campaignNeedsWatch(c) && campaignReadyToClaim(c));
+  const dropsLeft = watchable.reduce((n, c) =>
+    n + c.drops.filter(d => dropOpen(d) && d.required > 0 && d.current < d.required).length, 0);
+  const remMins = watchable.reduce((n, c) => n + remainingWatchMins(c), 0);
+  const soonEnd = camps.map(c => (c.endsAt ? Date.parse(c.endsAt) : NaN))
+    .filter(t => !Number.isNaN(t) && t > Date.now())
+    .sort((a, b) => a - b)[0];
+  const subLeft = camps.filter(c => c.drops.some(d => dropOpen(d) && isSubOnly(d)));
+  const goal = gameState.name || gameArg || 'game';
+  const summary = !camps.length
+    ? 'no active campaigns'
+    : [
+        `${camps.length} campaign${camps.length === 1 ? '' : 's'}`,
+        dropsLeft ? `${dropsLeft} drop${dropsLeft === 1 ? '' : 's'} · ≈${humanMins(remMins)}`
+          : (subLeft.length ? `sub-only left · ${truncate(String(subLeft[0].name || shortId(subLeft[0].id)), 22)}` : 'all drops claimed'),
+        claimable.length ? `${claimable.length} ready to claim` : null,
+        soonEnd ? `ends in ${humanMins((soonEnd - Date.now()) / 60000)}` : null,
+      ].filter(Boolean).join(C.dim('  ·  '));
+  out.push('');
+  out.push(rule('GOAL'));
+  out.push(lineLR(`  ${C.bold(goal)}`, C.dim(summary)));
+
+  // --- the stream we are on right now -------------------------------------
+  out.push('');
+  out.push(rule('MINING'));
+  const cur = [...watch.values()].find(s => s.live) || null;
+  if (!cur) {
+    out.push(`  ${C.dim(gameState.pick?.reason || statusLine || 'finding a live channel…')}`);
+  } else {
+    const sessionMins = (cur.channelCampaigns || [])
+      .reduce((sum, c) => sum + c.drops.reduce((x, d) => x + (gains.get(d.id) || 0), 0), 0);
+    const right = viewOnly ? C.dim('view only')
+      : cur.mining ? C.green('mining') + C.dim(sessionMins ? `  ·  +${sessionMins}m` : '')
+      : C.dim('standing by');
+    out.push(lineLR(`  ${C.green('●')}  ${C.bold(cur.login)}  ${C.dim('·  ' + (gameState.name || ''))}`, right));
+    const mining = cur.channelCampaigns || [];
+    if (!mining.length) out.push(`     ${C.dim('no collectable drop from this game on this stream')}`);
+    for (const c of mining) for (const line of renderMiningCampaign(c, '     ', 26)) out.push(line);
+
+    // Where we move next, once this stream has nothing left to earn. Only shown
+    // when some reward for this game actually requires a different channel.
+    const curInfo = { id: String(cur.channelId), login: cur.login, live: true, gameId: gameState.id, gameName: gameState.name };
+    const elsewhere = watchable.filter(c => !campaignMatchesChannel(c, curInfo));
+    if (elsewhere.length) {
+      const next = chooseGameChannel(elsewhere, [...gameState.channels.values()], null, gameState.liveDropId, new Set(), gameState.dropChannels);
+      if (next.channel) {
+        out.push(`     ${C.dim('then  →  ' + next.channel.login + (next.campaign ? '  ·  ' + (next.campaign.name || '') : ''))}`);
+      } else if (next.reason) {
+        out.push(`     ${C.dim('then  ·  ' + (elsewhere[0]?.name ? elsewhere[0].name + ' — ' : '') + next.reason)}`);
+      }
+    }
+  }
+  if (campaignError) out.push(`  ${C.yellow('⚠')} ${campaignError}`);
+
+  // --- every campaign/drop this game currently offers ----------------------
+  const chW = Math.max(8, termWidth() - 53);
+  out.push('');
+  out.push(rule(`DROPS  ·  ${goal}`));
+  if (!camps.length) {
+    out.push(`  ${C.dim('no campaigns found — try again when the game has an active drop event')}`);
+  }
+  const curInfo = cur ? { id: String(cur.channelId), login: cur.login, live: true, gameId: gameState.id, gameName: gameState.name } : null;
+  for (const camp of camps) {
+    const d = activeDrop(camp);
+    const namePlain = truncate(String(camp.name || shortId(camp.id)), 26);
+    let marker, statusPlain;
+    if (!d) {
+      const anyEarned = camp.drops.some(dropEarned);
+      marker = C.green('✔'); statusPlain = anyEarned ? 'collected' : 'claimed';
+    } else if (isSubOnly(d)) { marker = C.yellow('※'); statusPlain = 'sub only'; }
+    else if (campaignReadyToClaim(camp)) { marker = C.green('◆'); statusPlain = 'ready to claim'; }
+    else {
+      const pct = Math.round(100 * Math.min(1, d.current / Math.max(1, d.required)));
+      marker = curInfo && campaignMatchesChannel(camp, curInfo) ? C.cyan('▶') : C.dim('·');
+      statusPlain = `${String(pct).padStart(3)}%  ≈${humanMins(Math.max(0, d.required - d.current))} left`;
+    }
+    const liveNames = liveChannelsFor(camp).map(ch => ch.login);
+    const chPlain = liveNames.length ? liveNames.slice(0, 5).join(', ') : 'no eligible channel live';
+    out.push(`  ${marker}  ${namePlain.padEnd(27)}${C.dim(statusPlain.padEnd(20))}${C.dim(truncate(chPlain, chW))}`);
+  }
+
+  // --- collected vs missing rewards (the account ledger) --------------------
+  // earnedDropRewards tells us exactly what the account owns; the ledger gap
+  // detector surfaces team/streamer rewards (e.g. Team Picco "LEDOO Avatar")
+  // that no channel query exposes while uncollected.
+  if (gameMode && earnedLoaded) {
+    const gameNameLc = String(gameState.name || '').toLowerCase();
+    const gameEarned = gameNameLc ? [...earnedLedger.values()].filter(n => n && String(n).toLowerCase().includes(gameNameLc)) : [];
+    const missing = missingTeamDrops().filter(m => !earnedLedger.has(m.customId));
+    out.push('');
+    out.push(rule(`CATALOG  ·  collected / missing`));
+    out.push(`  ${C.green('✔')} ${earnedLedger.size} rewards owned${gameEarned.length ? C.dim(`  ·  ${gameEarned.length} look like ${gameState.name}`) : ''}`);
+    if (missing.length) {
+      for (const m of missing) {
+        out.push(`  ${C.yellow('✖')}  ${C.bold('missing team drop')}${C.dim('  slot ' + m.slot + '  ·  ' + m.customId.slice(-28))}`);
+      }
+      out.push(`  ${C.dim('these never appear on a live channel — mine them by asking the CLI to target the team parent campaign once its id is known')}`);
+    } else {
+      out.push(`  ${C.dim('no uncollected team rewards detected')}`);
+    }
+  }
+
+  // --- deliberately not collected -----------------------------------------
+  const others = [...inventory.values()]
+    .filter(c => !campaignInGame(c) && !campaignEnded(c) && c.drops.some(d => dropOpen(d)));
+  if (others.length) {
+    const byGame = new Map();
+    for (const c of others) byGame.set(c.game || 'unknown', (byGame.get(c.game || 'unknown') || 0) + 1);
+    const list = [...byGame.entries()].map(([g, n]) => `${g} (${n})`).join('  ·  ');
+    out.push('');
+    out.push(`  ${C.dim('not collecting')}  ${C.dim(truncate(list, termWidth() - 19))}`);
+  }
+
+  if (eventsLog.length) {
+    out.push('');
+    out.push(rule('RECENT'));
+    for (const e of eventsLog.slice(-3)) {
+      out.push(`  ${C.dim('↳')}  ${truncateAnsi(e.msg.trim(), termWidth() - 6)}`);
+    }
+  }
+  return out.join('\n');
+}
+
+function renderDashboard() {
+  if (gameMode) return renderGameDashboard();
+  const out = [];
+  const mins = Math.floor((Date.now() - startedAt) / 60000);
+  const earned = [...gains.values()].reduce((a, b) => a + b, 0);
+  const meta = [
+    accountLogin && C.dim(accountLogin),
+    earned > 0 && C.green(`+${earned}m`),
+    C.dim(`v${VERSION}`),
+    C.dim(`up ${humanMins(mins)}`),
+  ].filter(Boolean).join(C.dim('  ·  '));
+  out.push('');
+  out.push(lineLR(`  ${C.magenta(C.bold('⛏  PURPLE PICKAXE'))}`, meta));
+  out.push(rule());
+
+  const watchRows = [...watch.values()];
+  const activeIds = new Set();
+  for (const st of watchRows) if (st.live) for (const c of (st.channelCampaigns || [])) activeIds.add(c.id);
+  const campList = [...inventory.values()];
+  const idle = campList
+    .filter(c => !activeIds.has(c.id) && c.drops.some(d => dropOpen(d)))
+    .sort((a, b) => (a.name ? 0 : 1) - (b.name ? 0 : 1));
+  const allDone = campList.filter(c => c.drops.length && !c.drops.some(d => dropOpen(d)));
+
+  // --- what we're actively earning ---------------------------------------
+  out.push('');
+  out.push(rule(watchRows.some(s => s.mining) ? 'MINING' : 'WATCHING'));
+  if (!watchRows.length) {
+    out.push(`  ${C.dim('looking for a channel to watch…')}`);
+  }
+  for (const st of watchRows) {
+    const live = !!st.live;
+    const icon = live ? C.green('●') : C.dim('○');
+    const left = `  ${icon}  ${C.bold(st.login)}${st.gameName ? C.dim('  ·  ' + st.gameName) : ''}`;
+    const sessionMins = (st.channelCampaigns || [])
+      .reduce((sum, c) => sum + c.drops.reduce((x, d) => x + (gains.get(d.id) || 0), 0), 0);
+    let right;
+    if (viewOnly) right = C.dim('view only');
+    else if (!live) right = C.dim('offline — paused');
+    else if (st.mining) right = C.green('mining') + C.dim(sessionMins ? `  ·  +${sessionMins}m` : '');
+    else right = C.dim('standing by');
+    out.push(lineLR(left, right));
+
+    if (st.channelCampaigns === null) {
+      out.push(`     ${C.dim(live ? 'checking for drops…' : 'offline — progress shown when the channel is live')}`);
+    } else if (!st.channelCampaigns.length) {
+      out.push(`     ${C.dim(live ? 'no drops available on this channel' : 'offline — no active drops')}`);
+    } else {
+      for (const c of st.channelCampaigns) {
+        for (const line of renderMiningCampaign(c, '     ', 26)) out.push(line);
+      }
+    }
+  }
+  if (campaignError) out.push(`  ${C.yellow('⚠')} ${campaignError}`);
+
+  // --- everything else ----------------------------------------------------
+  if (idle.length) {
+    out.push('');
+    out.push(rule(`PAUSED  ·  ${idle.length}`));
+    idle.sort((a, b) => {
+      const pa = activeDrop(a), pb = activeDrop(b);
+      const pct = (d) => (d && d.required > 0 ? d.current / d.required : 0);
+      return pct(pb) - pct(pa);
+    });
+    for (const camp of idle) {
+      const d = activeDrop(camp);
+      const name = truncate(String(camp.name || shortId(camp.id)), 27);
+      let statusPlain = '   —  ';
+      if (isSubOnly(d)) statusPlain = 'sub only';
+      else if (d && d.required > 0) {
+        const pct = Math.round(100 * Math.min(1, d.current / d.required));
+        statusPlain = `${String(pct).padStart(3)}%  ${humanMins(Math.max(0, d.required - d.current))} left`;
+      } else if (d) statusPlain = 'ready';
+      const reason = truncate(campaignIdleReason(camp, watchRows), Math.max(12, termWidth() - 53));
+      out.push(`  ${C.dim('○')}  ${name.padEnd(28)}${C.dim(statusPlain.padEnd(19))}${C.dim(reason)}`);
+    }
+  }
+
+  if (allDone.length) {
+    out.push('');
+    out.push(`  ${C.green('✔')} ${allDone.length} campaign${allDone.length > 1 ? 's' : ''} fully claimed`);
+  }
+
+  if (eventsLog.length) {
+    out.push('');
+    out.push(rule('RECENT'));
+    for (const e of eventsLog.slice(-3)) {
+      out.push(`  ${C.dim('↳')}  ${truncateAnsi(e.msg.trim(), termWidth() - 6)}`);
+    }
+  }
+  return out.join('\n');
+}
+
+// Compact single-line status + key hints under the dashboard.
+function renderFooter() {
+  spinIdx = (spinIdx + 1) % GLYPH.spin.length;
+  const rows = [...watch.values()];
+  const active = rows.find(s => s.mining && s.live);
+  let text;
+  if (active) {
+    const camp = (active.channelCampaigns || []).find(c => campaignNeedsWatch(c));
+    const d = camp && activeDrop(camp);
+    text = `mining ${active.login}` + (d && d.required > 0 ? `  ·  ${d.current}/${d.required} min` : '');
+  } else if (rows.some(s => s.live)) {
+    text = `watching ${rows.find(s => s.live).login}  ·  waiting for credit`;
+  } else if (rows.length) {
+    text = `waiting for ${[...watch.keys()].join(', ')} to go live`;
+  } else {
+    text = statusLine;
+  }
+  const hints = gameMode ? 'ctrl+c ×2  quit' : (termWidth() >= 74 ? 'ctrl+c  reselect  ·  twice  quit' : 'ctrl+c ×2  quit');
+  return lineLR(`  ${C.cyan(GLYPH.spin[spinIdx])}  ${C.dim(text)}`, C.dim(hints));
+}
+
+function renderJson() {
+  const activeIds = new Set();
+  for (const st of watch.values()) if (st.live) for (const c of (st.channelCampaigns || [])) activeIds.add(c.id);
+  return JSON.stringify({
+    ts: new Date().toISOString(),
+    mode: gameMode ? 'game' : (channelList ? 'manual' : 'auto'),
+    game: gameMode ? {
+      input: gameArg, id: gameState.id, name: gameState.name,
+      currentChannel: gameState.current,
+      campaigns: orderedGameCampaigns({ includeSubs: true }).map(c => ({
+        campaignId: c.id, name: c.name, endsAt: c.endsAt,
+        collected: campaignCollected(c),
+        nextDrop: (() => { const d = nextDrop(c); return d ? { id: d.id, name: d.name, required: d.required, current: d.current } : null; })(),
+        liveChannels: liveChannelsFor(c).map(ch => ch.login),
+        drops: c.drops.map(d => ({ id: d.id, name: d.name, required: d.required, current: d.current, claimed: d.claimed, collected: dropEarned(d), earnedThisSession: gains.get(d.id) || 0 })),
+      })),
+      catalog: { collected: [...earnedItems].sort(), missing: missingTeamDrops().map(x => ({ item: x.name, parent: x.parentId, customId: x.customId })) },
+    } : null,
+    watching: [...watch.values()].map(st => ({
+      login: st.login, live: !!st.live, mining: !!st.mining, game: st.gameName || null,
+      sessionMinutes: (st.channelCampaigns || [])
+        .reduce((sum, c) => sum + c.drops.reduce((x, d) => x + (gains.get(d.id) || 0), 0), 0),
+      activeCampaigns: (st.channelCampaigns || []).map(c => c.id),
+    })),
+    inventory: [...inventory.values()].map(c => ({
+      campaignId: c.id, name: c.name, game: c.game,
+      collected: campaignCollected(c),
+      collectingNow: activeIds.has(c.id) && campaignNeedsWatch(c),
+      drops: c.drops.map(d => ({ id: d.id, name: d.name, required: d.required, current: d.current, claimed: d.claimed, collected: dropEarned(d), earnedThisSession: gains.get(d.id) || 0 })),
+    })),
+  });
+}
+
+function errorPanel(what, why, fix) {
+  const lines = [C.red(C.bold('✖ ' + what)), ''];
+  for (const [label, text] of [['why', why], ['fix', fix]]) {
+    let cur = '';
+    const words = String(text).split('\n').join(' \n ').split(' ');
+    const wrapped = [];
+    for (const word of words) {
+      if ((cur + ' ' + word).trim().length > 72) { wrapped.push(cur.trim()); cur = word; }
+      else cur += (cur ? ' ' : '') + word;
+    }
+    wrapped.push(cur.trim());
+    wrapped.forEach((l, i) => lines.push((i === 0 ? C.yellow(label + '   ') : '      ') + l));
+  }
+  const width = Math.max(...lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, '').length)) + 2;
+  console.error(C.red('╭' + '─'.repeat(width) + '╮'));
+  lines.forEach(l => console.error(C.red('│ ' + l + ' '.repeat(Math.max(0, width - 1 - l.replace(/\x1b\[[0-9;]*m/g, '').length)) + '│')));
+  console.error(C.red('╰' + '─'.repeat(width) + '╯'));
+}
+
+// picker
+async function interactivePicker() {
+  let follows = [];
+  const r = await gqlPersisted('eecf815273d3d949e5cf0085cc5084cd8a1b5b7b6f7990cf43cb0beadf546907', 'ChannelFollows', { limit: 100, order: 'ASC' });
+  for (const e of r?.data?.user?.follows?.edges || []) if (e?.node?.login) follows.push(e.node.login);
+  if (!follows.length) {
+    if (!isTTY) return { list: [], manual: false };
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const answer = await new Promise(res => rl.question('Channel(s) to mine: ', res)).finally(() => rl.close());
+    return { list: answer.split(',').map(s => s.trim().toLowerCase()).filter(Boolean), manual: true };
+  }
+  if (!isTTY || jsonOut) { console.log('Followed: ' + follows.join(', ')); process.exit(0); }
+  const selected = new Set();
+  let cursor = 0, scroll = 0;
+  const VIEW = 15;
+  console.log(C.bold('\n  Pick channels') + C.dim('  (↑/↓ move · space select · a all · enter start · esc auto)'));
+  const draw = () => {
+    process.stdout.write('\x1b[J');
+    follows.slice(scroll, scroll + VIEW).forEach((f, i) => {
+      const idx = scroll + i;
+      const sel = selected.has(f);
+      process.stdout.write('\n  ' + (idx === cursor ? C.cyan('❯ ') : '  ') + (sel ? C.green('[×]') : C.dim('[ ]')) + ' ' + (sel ? C.bold(f) : f));
+    });
+    if (follows.length > VIEW) process.stdout.write(C.dim(`\n  ${cursor + 1}/${follows.length}`));
+  };
+  draw();
+  return await new Promise((resolve) => {
+    readline.emitKeypressEvents(process.stdin);
+    if (process.stdin.isTTY) process.stdin.setRawMode(true);
+    const done = (list, manual) => {
+      if (process.stdin.isTTY) process.stdin.setRawMode(false);
+      process.stdin.removeListener('keypress', onKey);
+      console.log('');
+      resolve({ list, manual });
+    };
+    const onKey = (str, key) => {
+      if (key.name === 'up') { cursor = Math.max(0, cursor - 1); scroll = Math.min(scroll, cursor); draw(); }
+      else if (key.name === 'down') { cursor = Math.min(follows.length - 1, cursor + 1); scroll = Math.max(scroll, cursor - VIEW + 1); draw(); }
+      else if (key.name === 'space') { const f = follows[cursor]; selected.has(f) ? selected.delete(f) : selected.add(f); draw(); }
+      else if (key.name === 'a') { follows.forEach(f => selected.add(f)); draw(); }
+      else if (key.name === 'escape') { done([], false); }
+      else if (key.name === 'return' || key.name === 'enter') { done([...selected], true); }
+      else if (key.ctrl && key.name === 'c') { done(null, false); }
+    };
+    process.stdin.on('keypress', onKey);
+  });
+}
+
+// main
+async function verifyToken() {
+  const r = await gqlQuery('query { currentUser { id login } }');
+  if (r?.__unauthorized) authFail('login check');
+  if (r?.__network_error) { errorPanel('Cannot reach Twitch', `Network error: ${r.__network_error}`, 'Check your internet connection.'); browserShutdown(); releasePidLock(); process.exit(1); }
+  if (r?.errors || !r?.data?.currentUser) { errorPanel('Login check failed', JSON.stringify(r?.errors || r).slice(0, 160), 'Re-copy the auth-token cookie.'); browserShutdown(); releasePidLock(); process.exit(1); }
+  userId = r.data.currentUser.id;
+  accountLogin = r.data.currentUser.login;
+  return r.data.currentUser.login;
+}
+
+// Build the channel drops query with/without extended fields so a Twitch
+// schema change to any one field can't blank out drop tracking entirely.
+function buildChannelDropsQuery(withExtended) {
+  return `query($channelID: ID!) {
+  channel(id: $channelID) {
+    id
+    viewerDropCampaigns {
+      id
+      name
+      status
+      endAt${withExtended ? '\n      allow { isEnabled channels { id } }' : ''}
+      game { id displayName }
+      timeBasedDrops {
+        id
+        name
+        requiredMinutesWatched${withExtended ? '\n        requiredSubs' : ''}
+        endAt
+        self { currentMinutesWatched isClaimed dropInstanceID }
+        benefitEdges { benefit { name } }
+      }
+    }
+  }
+}`;
+}
+let extChannelDropsSupported = true;
+const dropTierSort = (a, b) => {
+  const ar = a?.requiredMinutesWatched || 0, br = b?.requiredMinutesWatched || 0;
+  return ar !== br ? ar - br : String(a?.id || '').localeCompare(String(b?.id || ''));
+};
+function campaignEnded(c) {
+  if (!c) return true;
+  const s = typeof c.status === 'string' ? c.status.toUpperCase() : '';
+  if (s === 'EXPIRED' || s === 'DELETED') return true;
+  const end = c.endAt || c.endsAt;
+  if (end) { const e = Date.parse(end); if (!isNaN(e) && e <= Date.now()) return true; }
+  return false;
+}
+
+// Fetch the campaigns that can actually be collected on a specific channel.
+//
+// Two sources are merged:
+//   1. inventory.dropCampaignsInProgress — campaigns already being farmed.
+//      Twitch's viewerDropCampaigns OMITS these, so relying on it alone hid
+//      team drops like "Team hJune Turret" that were active on blooprint.
+//   2. channel.viewerDropCampaigns — newly available / sitewide campaigns.
+// A campaign qualifies when the channel is live, the live game matches, and
+// the channel passes the campaign allowlist (when one is set).
+async function fetchChannelDrops(login, chInfo) {
+  let info = chInfo;
+  if (!info) {
+    const live = await checkLive([login]);
+    info = live.get(login) || null;
+  }
+  let cid = info?.id;
+  if (!cid) {
+    const chanRes = await gqlQuery(`{ user(login: "${login}") { id } }`);
+    cid = chanRes?.data?.user?.id;
+  }
+  if (!cid) return null;
+  if (!info) info = { id: cid, live: false, gameId: null, gameName: null };
+
+  const out = new Map();
+
+  // 1) in-progress campaigns (inventory) that are collectable on this channel.
+  // For an offline channel we can't compare the live game, but an allowlist
+  // that includes the channel is enough to show its progress (earning paused).
+  for (const camp of inventory.values()) {
+    const here = info.live
+      ? campaignMatchesChannel(camp, info)
+      : campaignAllowlistIncludes(camp, cid);
+    if (!here) continue;
+    out.set(camp.id, { ...camp, allowedOnChannel: true, activeHere: info.live, source: 'inventory' });
+  }
+
+  // 2) campaigns Twitch advertises for this channel (sitewide / newly started)
+  const useExtended = extChannelDropsSupported;
+  let res = await gqlQuery(useExtended ? buildChannelDropsQuery(true) : buildChannelDropsQuery(false), { channelID: cid });
+  if (useExtended && res?.errors && !res?.data?.channel?.viewerDropCampaigns) {
+    extChannelDropsSupported = false;
+    res = await gqlQuery(buildChannelDropsQuery(false), { channelID: cid });
+  }
+  // The web client's viewer feed can be empty while the TV client still sees
+  // the campaign (notably new/sitewide drops). Try TV before giving up.
+  if (!(res?.data?.channel?.viewerDropCampaigns || []).length) {
+    const tvToken = loadTvToken();
+    if (tvToken) {
+      const tvHeaders = {
+        'Client-Id': TV_CLIENT_ID,
+        'Authorization': `OAuth ${tvToken}`,
+        'X-Device-Id': clientId_fp.deviceId,
+        'User-Agent': TV_UA,
+      };
+      const tvRes = await gqlQuery(extChannelDropsSupported ? buildChannelDropsQuery(true) : buildChannelDropsQuery(false), { channelID: cid }, tvHeaders);
+      if ((tvRes?.data?.channel?.viewerDropCampaigns || []).length) res = tvRes;
+    }
+  }
+  const campaigns = res?.data?.channel?.viewerDropCampaigns || [];
+  for (const c of campaigns) {
+    if (!c.timeBasedDrops?.length || campaignEnded(c)) continue;
+    const liveDrops = c.timeBasedDrops.filter(d => !(d.endAt && !isNaN(Date.parse(d.endAt)) && Date.parse(d.endAt) <= Date.now()));
+    if (!liveDrops.length) continue;
+    if (out.has(c.id)) continue; // inventory version already has fresher progress
+    const norm = normalizeCampaign({ ...c, timeBasedDrops: liveDrops }, false);
+    if (!info.live) continue;
+    if (!campaignGameMatches(norm, info)) continue;
+    if (norm.allowEnabled && norm.allowChannelIds.length && !norm.allowChannelIds.map(String).includes(String(cid))) continue;
+    norm.allowedOnChannel = true;
+    norm.activeHere = true;
+    norm.source = 'channel';
+    out.set(c.id, norm);
+  }
+
+  return [...out.values()];
+}
+
+let earnedLedgerAt = 0;
+// Refresh the earned-reward catalog. Cheap enough to run each cycle, but gated
+// to at most once per 90s in long-running modes so it never spams the API.
+async function refreshEarned(force = false) {
+  if (!force && earnedLoaded && Date.now() - earnedLedgerAt < 90000) return earnedLoaded;
+  const ok = await fetchEarnedRewards();
+  if (ok) earnedLedgerAt = Date.now();
+  else if (!earnedLoaded) await fetchEarnedLedger();
+  if (earnedLoaded && !earnedLedgerAt) earnedLedgerAt = Date.now();
+  return earnedLoaded;
+}
+
+async function pollCycle() {
+  await refreshEarned();
+  const ok = await fetchInventory();
+  campaignError = ok ? null : 'inventory poll failed';
+  // Game mode keeps its own per-channel view (only this game's campaigns).
+  // Refreshing it here would pull in unrelated games from the channel.
+  if (gameMode) { syncGameCampaigns(); return ok; }
+  // Populate per-channel active drops for watched channels. Offline channels
+  // still get their allowlisted campaigns so a manual target keeps showing
+  // progress (paused) instead of vanishing.
+  for (const [login, st] of watch) {
+    if (!st.live) st.mining = false;
+    const info = st.live
+      ? { id: st.channelId, live: true, gameId: st.gameId, gameName: st.gameName }
+      : (st.channelId ? { id: st.channelId, live: false, gameId: null, gameName: null } : null);
+    try { st.channelCampaigns = info ? await fetchChannelDrops(login, info) : null; }
+    catch { st.channelCampaigns = null; }
+  }
+  return ok;
+}
+
+// Manual mode should show the requested channel(s) even when offline, with the
+// campaigns they're allowlisted for. Auto mode only shows live channels.
+async function syncManualChannels() {
+  if (!channelList) return;
+  const logins = channelList.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  const lives = await checkLive(logins);
+  for (const login of logins) {
+    const info = lives.get(login) || null;
+    const st = watch.get(login) || { login, watchedThisSession: 0 };
+    if (info) {
+      st.channelId = info.id;
+      st.live = info.live;
+      st.gameId = info.gameId;
+      st.gameName = info.gameName;
+      if (!info.live) { st.mining = false; st.gameName = null; st.gameId = null; }
+    }
+    try { st.channelCampaigns = await fetchChannelDrops(login, info); }
+    catch { st.channelCampaigns = null; }
+    watch.set(login, st);
+  }
+}
+
+async function main() {
+  if (args.length === 0) {
+    console.log(C.magenta(C.bold('⛏ purple-pickaxe')) + C.dim(`  v${VERSION}`));
+    console.log('');
+    console.log(`  ${C.cyan('→')} node index.js                  ${C.dim('auto: watch allowed live channels')}`);
+    console.log(`  ${C.cyan('→')} node index.js --game rust      ${C.dim('collect every drop for a game')}`);
+    console.log(`  ${C.cyan('→')} node index.js --login           ${C.dim('one-time browser login')}`);
+    console.log(`  ${C.cyan('→')} node index.js --help            ${C.dim('all options')}`);
+    process.exit(0);
+  }
+  if (hasFlag('--login')) {
+    const bin = chromeBinary();
+    if (!bin) { console.error('No Chrome found'); process.exit(1); }
+    console.log(C.cyan('Opening Twitch login - log in and close the window'));
+    const profile = CHROME_PROFILE;
+    const loginProc = spawn(bin, [`--user-data-dir=${profile}`, '--start-maximized', '--no-first-run', 'https://www.twitch.tv/login'], { stdio: 'ignore' });
+    loginProc.on('exit', () => { console.log(C.green('✔') + ' session saved'); process.exit(0); });
+    return;
+  }
+  const tokenArg = argValue('--token');
+  if (tokenArg) { saveToken(tokenArg); token = tokenArg; if (!quiet && !jsonOut) console.log(C.green('✔') + ' token saved'); }
+  else token = loadToken();
+  if (!token) {
+    errorPanel('No auth token found', 'The CLI needs the auth-token cookie.', 'twitch.tv → F12 → Application → Cookies → copy "auth-token", then:\n  node index.js --token "TOKEN"');
+    process.exit(1);
+  }
+  initFingerprint();
+  await refreshClientVersion();
+  const login = await verifyToken();
+  if (!quiet && !jsonOut) console.log(C.green('✔') + ` logged in as ${C.bold(login)}`);
+  if (catalogMode) {
+    await refreshEarned(true);
+    if (!earnedLoaded) { errorPanel('Could not load reward catalog', 'earnedDropRewards returned nothing.', 'Re-run, or check the auth token.'); process.exit(1); }
+    const missing = missingTeamDrops().filter(m => !earnedLedger.has(m.customId));
+    if (jsonOut) {
+      console.log(JSON.stringify({ collected: [...earnedLedger.entries()].map(([id, name]) => ({ id, name })), missingTeamDrops: missing }, null, 2));
+    } else {
+      const out = [];
+      out.push('');
+      out.push(C.magenta(C.bold('⛏  PURPLE PICKAXE')) + C.dim(`  ·  catalog  ·  ${accountLogin || login}`));
+      out.push(rule(`COLLECTED  ·  ${earnedLedger.size} rewards`));
+      for (const [id, name] of [...earnedLedger.entries()].sort((a, b) => String(a[1] || '').localeCompare(String(b[1] || '')))) {
+        out.push(`  ${C.green('✔')}  ${truncate(String(name || id), 34).padEnd(35)}${C.dim(id.slice(0, 40))}`);
+      }
+      out.push('');
+      out.push(rule('MISSING  ·  inferred'));
+      if (missing.length) for (const m of missing) out.push(`  ${C.yellow('✖')}  ${C.bold('team slot ' + m.slot)}  ${C.dim(m.customId)}`);
+      else out.push(`  ${C.dim('nothing missing in a known team block')}`);
+      console.log(out.join('\n'));
+    }
+    process.exit(0);
+  }
+  if (!gameMode && !channelList && !autoMode) {
+    const picked = await interactivePicker();
+    if (picked.list === null) { console.log(C.dim('bye')); process.exit(0); }
+    if (picked.list.length) channelList = picked.list.join(',');
+  }
+  if (oneshot) {
+    await pollCycle();
+    // One-shot reports what would actually be watched/collected right now
+    // without launching a browser. With -c it checks those channels; with
+    // --auto it runs the real slot picker.
+    let picked = [];
+    let pickReason = null;
+    if (channelList) {
+      const logins = channelList.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+      const lives = await checkLive(logins);
+      for (const login of logins) {
+        const info = lives.get(login) || null;
+        const st = {
+          login, live: !!(info && info.live),
+          gameId: info?.gameId || null, gameName: info?.gameName || null,
+          channelId: info?.id || null, watchedThisSession: 0,
+        };
+        if (info) { try { st.channelCampaigns = await fetchChannelDrops(login, info); } catch { st.channelCampaigns = null; } }
+        else st.channelCampaigns = null;
+        watch.set(login, st);
+      }
+    } else if (autoMode) {
+      const res = await pickWatchSlots();
+      picked = res.slots;
+      pickReason = res.reason;
+      if (debug) console.error(C.dim(`[slots] ${picked.map(s => `${s.login}(${s.remaining}m)`).join(', ') || 'none'}${pickReason ? ' — ' + pickReason : ''}`));
+      for (const s of picked) {
+        const st = { login: s.login, live: true, gameId: s.info.gameId, gameName: s.info.gameName, channelId: s.info.id, watchedThisSession: 0 };
+        try { st.channelCampaigns = await fetchChannelDrops(s.login, s.info); } catch { st.channelCampaigns = null; }
+        watch.set(s.login, st);
+      }
+    } else if (gameMode) {
+      const ok = await scanGame();
+      if (!ok) campaignError = gameState.error;
+      else {
+        const pick = pickGameTarget();
+        if (pick.channel) await applyGameSlot(pick);
+      }
+    }
+    if ((autoMode || gameMode) && !picked.length && pickReason) campaignError = pickReason;
+    try { await refreshDropProgress(); } catch {}
+    await claimPass();
+    if (jsonOut) console.log(renderJson());
+    else if (!quiet) console.log(renderDashboard());
+    browserShutdown();
+    releasePidLock();
+    process.exit(0);
+  }
+  if (!acquirePidLock()) {
+    errorPanel('Another miner is running', 'A live instance holds the lock file.', 'Stop the other instance first.');
+    process.exit(1);
+  }
+  let wantsReselect = false;
+  process.on('SIGINT', () => {
+    if (wantsReselect) { browserShutdown(); releasePidLock(); process.exit(0); }
+    wantsReselect = true;
+    console.log('\n' + C.dim(gameMode ? 'ctrl+c  twice  quit' : 'ctrl+c  reselect channels  ·  twice  quit'));
+  });
+  process.on('SIGTERM', () => { browserShutdown(); releasePidLock(); process.exit(0); });
+  process.on('exit', () => { browserShutdown(); releasePidLock(); });
+  process.on('unhandledRejection', (e) => { logEvent(`⚠ unhandled: ${e?.message || e}`); });
+  // Prime inventory BEFORE the first slot pick. Previously the first pick ran
+  // against an empty inventory, found "no campaign has watch time left", and
+  // then waited a full minute before trying again — leaving the dashboard on
+  // "discovering channels…".
+  statusLine = gameMode ? `indexing ${gameArg}…` : 'loading inventory…';
+  try { await pollCycle(); } catch (e) { campaignError = 'initial poll failed: ' + e.message; }
+  if (gameMode) {
+    try { await gameTick(); } catch (e) { campaignError = e.message; }
+    if (!gameState.id) {
+      errorPanel('Game not found', gameState.error || `No game named "${gameArg}"`, 'Use the exact name shown on Twitch, e.g. --game rust');
+      browserShutdown();
+      releasePidLock();
+      process.exit(1);
+    }
+  }
+  if (channelList) { try { await syncManualChannels(); } catch {} }
+  let lastEvent = 0, lastClaim = Date.now(), lastDash = 0, lastWatch = 0;
+  while (true) {
+    const now = Date.now();
+    try {
+      if (wantsReselect && isTTY && !gameMode) {
+        wantsReselect = false;
+        const picked = await interactivePicker();
+        if (picked.list === null) { browserShutdown(); releasePidLock(); process.exit(0); }
+        channelList = picked.list.length ? picked.list.join(',') : null;
+        watch.clear();
+        if (channelList) { try { await syncManualChannels(); } catch {} }
+        console.log(C.green('✔') + ' now mining: ' + (channelList || 'auto mode'));
+      }
+      if (now - lastEvent >= (gameMode ? GAME_PICK_MS : 60000)) {
+        lastEvent = now + Math.floor(Math.random() * 6000);
+        if (gameMode) {
+          await gameTick();
+        } else {
+        if (channelList) { try { await syncManualChannels(); } catch {} }
+        const { slots, reason } = await pickWatchSlots();
+        if (debug) console.error(C.dim(`[slots] ${slots.map(s => `${s.login}(${s.remaining}m)`).join(', ') || 'none'}${reason ? ' — ' + reason : ''}`));
+        if (viewOnly) { /* preview only */ }
+        else if (channelList) {
+          // Manual channels are managed by syncManualChannels; keep them all.
+          const liveNames = [...watch.values()].filter(s => s.live).map(s => s.login);
+          statusLine = liveNames.length ? `mining ${liveNames.join(' + ')}` : 'manual channel(s) offline';
+        } else if (slots.length) {
+          await applyWatchSlots(slots);
+          statusLine = `mining ${slots.map(s => s.login).join(' + ')}`;
+        } else {
+          statusLine = reason || 'nothing to earn';
+          await applyWatchSlots([]);
+        }
+        }
+      }
+      // Earn watch time every ~20s, mirroring the Twitch player. Runs for all
+      // live watched channels, including manual ones that came online.
+      if (!viewOnly && now - lastWatch >= WATCH_INTERVAL_MS) {
+        lastWatch = now;
+        const targets = [...watch.values()].filter(s => s.live);
+        if (targets.length) {
+          statusLine = `mining ${targets.map(s => s.login).join(' + ')}`;
+          const results = await Promise.allSettled(targets.map(s => watchPass(s.login)));
+          results.forEach((res, i) => {
+            const st = targets[i];
+            if (res.status === 'fulfilled') {
+              st.mining = true; st.watchError = null; st.chunks = res.value.ok;
+              st.watchFailures = 0;
+            } else {
+              st.mining = false;
+              st.watchError = String(res.reason?.message || res.reason).slice(0, 120);
+              st.watchFailures = (st.watchFailures || 0) + 1;
+              st.failedAt = Date.now();
+              if (debug) console.error(C.dim(`[watch] ${st.login}: ${st.watchError}`));
+            }
+          });
+          try { await refreshDropProgress(); } catch {}
+          if (jsonOut) console.log(renderJson());
+          // A dead stream means the drop is not advancing; re-evaluate the
+          // target immediately instead of waiting for the next pick interval.
+          if (gameMode && results.some(r => r.status === 'rejected')) lastEvent = 0;
+        }
+      }
+      if (now - lastClaim >= POLL_MS || pendingClaim) {
+        lastClaim = now + Math.floor(Math.random() * 8000);
+        pendingClaim = false;
+        statusLine = 'polling drops…';
+        await pollCycle();
+        const claimedNow = await claimPass();
+        // A claim settles one campaign, so re-run the pick on the next second
+        // instead of waiting up to 30s — this is what rolls straight into the
+        // next account-eligible drop under the same game.
+        if (claimedNow) lastEvent = 0;
+        if (jsonOut) console.log(renderJson());
+      }
+      if (!jsonOut && !quiet && isTTY && now - lastDash >= 1000) {
+        lastDash = now;
+        console.clear();
+        console.log(renderDashboard());
+        console.log('\n' + renderFooter());
+      }
+    } catch (e) { console.error(C.red('✖ ' + e.message)); }
+    await sleep(1000);
+  }
+}
+
+main().catch(e => { errorPanel('Fatal error', String(e.message || e), 'Run with --debug for details.'); browserShutdown(); releasePidLock(); process.exit(1); });
