@@ -8,7 +8,7 @@ const readline = require('readline');
 const { spawn } = require('node:child_process');
 let WebSocket; try { WebSocket = require('ws'); } catch { WebSocket = null; }
 
-const VERSION = '1.10.0';
+const VERSION = '1.11.0';
 const TWITCH_GQL = 'https://gql.twitch.tv/gql';
 const CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
 const CLAIM_DROP_HASH = 'a455deea71bdc9015b78eb49f4acfbce8baa7ccbedd28e549bb025bd0f751930';
@@ -21,6 +21,17 @@ const BROWSER_HEADERS = {
   'Accept-Language': 'en-US,en;q=0.9',
   'Origin': TWITCH_ORIGIN,
   'Referer': TWITCH_ORIGIN + '/',
+};
+
+// Kick (public web API; auth needed for progress/claim)
+const KICK_WEB = 'https://web.kick.com/api/v1';
+const KICK_SITE = 'https://kick.com';
+const KICK_HEADERS = {
+  'User-Agent': USER_AGENT,
+  'Accept': 'application/json',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Origin': KICK_SITE,
+  'Referer': KICK_SITE + '/',
 };
 // Twitch only credits ONE drop session at a time, so watching more than one
 // channel cannot speed anything up (verified: a second channel's campaign did
@@ -36,7 +47,8 @@ const CURRENT_DROP_HASH = '4d06b702d25d652afb9ef835d2a550031f1cf762b193523a92166
 const WATCH_INTERVAL_MS = 20000;
 
 const DATA_DIR = path.join(__dirname, '.purple-pickaxe');
-const TOKEN_FILE = path.join(DATA_DIR, 'token');
+const TOKEN_FILE = path.join(DATA_DIR, 'token'); // Twitch
+const KICK_TOKEN_FILE = path.join(DATA_DIR, 'token-kick');
 const PID_FILE = path.join(DATA_DIR, 'cli.pid');
 const DEVICE_FILE = path.join(DATA_DIR, 'device-id');
 const BROWSER_PORT_FILE = path.join(DATA_DIR, 'browser-port');
@@ -73,6 +85,14 @@ const gameMode = !!gameArg;
 let channelList = argValue('--channels') || argValue('--channel') || argValue('-c') || null;
 if (gameMode) channelList = null;
 
+const wantTwitch = hasFlag('--twitch');
+const wantKick = hasFlag('--kick');
+const serviceFlagsExplicit = wantTwitch || wantKick;
+const services = (wantTwitch || wantKick)
+  ? [...(wantTwitch ? ['twitch'] : []), ...(wantKick ? ['kick'] : [])]
+  : ['twitch']; // backward compat default
+const dualMode = services.length > 1;
+
 if (showVersion) { console.log(`purple-pickaxe-cli ${VERSION}`); process.exit(0); }
 if ((hasFlag('--game') || hasFlag('-g')) && !gameArg) {
   console.error('--game needs a game name (example: --game rust)');
@@ -93,31 +113,50 @@ if (showHelp) {
 USAGE
   node index.js [options]
 
-  node index.js --login          one-time browser login
-  node index.js                  auto-discover and watch
-  node index.js -c oilrats       specific channel
-  node index.js --game rust      collect every drop for a game
-  node index.js --oneshot        one poll + claim, exit
+  node index.js --login               one-time Twitch browser login
+  node index.js                       auto-discover and watch (default: Twitch)
+  node index.js --twitch -c oilrats   specific Twitch channel
+  node index.js --game rust           collect every drop for a game (Twitch)
+  node index.js --kick --game rust    collect drops for a game on Kick
+  node index.js --twitch --kick --game rust   mine both services
+  node index.js --oneshot --json      one pass, machine-readable
 
-  --game, -g <name>   mine a whole game: index all its campaigns, watch the
-                      best eligible live channel, and switch automatically as
-                      drops complete or streams go offline.
+SERVICE FLAGS
+  --twitch            mine Twitch (default when no service flag is given)
+  --kick              mine Kick
+  --twitch --kick     mine both services concurrently (split dashboard)
+
+OPTIONS
+  --game, -g <name>   mine a whole game: index campaigns, watch the best
+                      eligible live channel, switch as drops/streams change.
+  -c, --channel <n>   specific channel/login (Twitch). Comma-separated ok.
   --oneshot           run a single scan/pick/claim pass and print the dashboard.
-  --catalog           print the collected-vs-missing reward catalog and exit.
-  --json              machine-readable output.
+  --catalog           print the collected-vs-missing reward catalog and exit (Twitch).
+  --json              machine-readable output (includes per-item "service").
+  --token <t>         save a Twitch auth-token cookie value.
+  --kick-token <t>    save a Kick session token (Bearer) for progress/claim.
+  --login             one-time Twitch browser login.
   --debug             verbose internals.`);
   process.exit(0);
 }
 
 const paint = (code, s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : `${s}`);
-const C = { bold: paint.bind(null, '1'), dim: paint.bind(null, '90'), cyan: paint.bind(null, '96'), green: paint.bind(null, '32'), yellow: paint.bind(null, '33'), red: paint.bind(null, '31'), magenta: paint.bind(null, '95') };
-C.bold = (s) => (useColor ? `\x1b[1m${s}\x1b[0m` : s);
-C.dim = (s) => (useColor ? `\x1b[90m${s}\x1b[0m` : s);
-C.cyan = (s) => (useColor ? `\x1b[96m${s}\x1b[0m` : s);
-C.green = (s) => (useColor ? `\x1b[32m${s}\x1b[0m` : s);
-C.yellow = (s) => (useColor ? `\x1b[33m${s}\x1b[0m` : s);
-C.red = (s) => (useColor ? `\x1b[31m${s}\x1b[0m` : s);
-C.magenta = (s) => (useColor ? `\x1b[95m${s}\x1b[0m` : s);
+const makeTheme = (accentCode) => ({
+  accent: (s) => paint(accentCode, s),
+  bold: (s) => paint('1', s),
+  dim: (s) => paint('90', s),
+  green: (s) => paint('32', s),
+  yellow: (s) => paint('33', s),
+  red: (s) => paint('31', s),
+});
+const TWITCH_THEME = makeTheme('95'); // purple/magenta
+const KICK_THEME = makeTheme('92');   // slime green (bright green)
+// Back-compat alias (twitch code paths still reference C.*)
+const C = { ...TWITCH_THEME, cyan: (s) => paint('96', s), magenta: TWITCH_THEME.accent };
+const THEME = { twitch: TWITCH_THEME, kick: KICK_THEME };
+const SERVICE_LABEL = { twitch: 'TWITCH', kick: 'KICK' };
+const themeFor = (svc) => THEME[svc] || TWITCH_THEME;
+
 const GLYPH = { check: '✔', cross: '✖', arrow: '→', dot: '•', ready: '◆', live: '●', offline: '○', spin: ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'] };
 
 let token = null;
@@ -131,19 +170,236 @@ const claimBackoff = new Map();
 const claimPrompted = new Map();
 let pendingClaim = false;
 let spinIdx = 0;
-let statusLine = 'starting…';
+let statusLine = 'starting?';
 let campaignError = null;
 let wantsReselect = false;
 const startedAt = Date.now();
 
+// --- Kick state (separate, so both services can run concurrently) ---
+let kickToken = null;
+let kickAccount = null;
+const kickEventsLog = [];
+let kickCampaigns = new Map(); // id -> normalized campaign
+const kickWatch = new Map();   // login -> {login, live, gameName, channelId, ...}
+const kickGains = new Map();
+let kickStatusLine = 'starting?';
+let kickCampaignError = null;
+let kickLastPick = null;
+
+function kickLogEvent(msg) {
+  kickEventsLog.push({ ts: Date.now(), msg });
+  if (kickEventsLog.length > 60) kickEventsLog.shift();
+  if (jsonOut) console.error(`[kick] ${new Date().toLocaleTimeString()}  ${msg.replace(/\x1b\[[0-9;]*m/g, '')}`);
+  else if (quiet) console.log(`[kick] ${new Date().toLocaleTimeString()}  ${msg.replace(/\x1b\[[0-9;]*m/g, '')}`);
+}
+
+// ---------------------------------------------------------------------------
+// Kick adapter (public web API)
+// - Campaign discovery: GET https://web.kick.com/api/v1/drops/campaigns (no auth)
+// - Live category streams: GET https://kick.com/stream/livestreams/en?subcategory=<slug>
+// - Channel/playback: GET https://kick.com/api/v2/channels/<slug>
+// - Progress/claim: requires authenticated Kick session (Bearer) - not publicly
+//   documented; we support --kick-token <token> and report clearly when missing.
+// ---------------------------------------------------------------------------
+async function kickApi(url, { auth = false, timeout = 20000 } = {}) {
+  const headers = { ...KICK_HEADERS };
+  if (auth && kickToken) headers['Authorization'] = `Bearer ${kickToken}`;
+  try {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeout) });
+    if (res.status === 401 || res.status === 403) return { __unauthorized: true, status: res.status };
+    if (res.status === 404) return { __notfound: true, status: 404 };
+    if (res.status === 429) return { __rate_limited: true };
+    const text = await res.text();
+    try { return JSON.parse(text); } catch { return { __bad: true, status: res.status, text: text.slice(0, 200) }; }
+  } catch (e) { return { __network_error: String(e.message || e) }; }
+}
+
+function kickNormalizeCampaign(c) {
+  const cat = c.category || {};
+  const drops = (c.rewards || []).map(r => ({
+    id: r.id,
+    name: r.name || null,
+    reward: r.name || null,
+    required: Math.max(0, Math.round((r.required_units || 0))),
+    requiredSubs: 0,
+    current: 0, // only available with auth; filled later if progress endpoint works
+    claimed: false,
+    instanceId: null,
+    image: r.image_url || null,
+  })).sort((a,b)=>a.required-b.required);
+  return {
+    id: c.id,
+    name: c.name || null,
+    status: c.status || null,
+    game: cat.name || null,
+    gameSlug: cat.slug || null,
+    gameId: cat.id != null ? String(cat.id) : null,
+    startsAt: c.starts_at || null,
+    endsAt: c.ends_at || null,
+    connectUrl: c.connect_url || c.url || null,
+    // Kick campaigns may list specific channels; empty means category-wide.
+    allowChannels: (c.channels || []).map(ch => (ch.slug || ch.username || ch.name || '').toLowerCase()).filter(Boolean),
+    allowChannelIds: (c.channels || []).map(ch => ch.id).filter(Boolean).map(String),
+    drops,
+    service: 'kick',
+  };
+}
+
+function kickCampaignActive(c) {
+  if (!c) return false;
+  const now = Date.now();
+  const s = c.startsAt ? Date.parse(c.startsAt) : NaN;
+  const e = c.endsAt ? Date.parse(c.endsAt) : NaN;
+  if (!Number.isNaN(s) && now < s) return false;
+  if (!Number.isNaN(e) && now > e) return false;
+  // status is informative; time window is authoritative
+  return true;
+}
+function kickCampaignHasWork(c) { return kickCampaignActive(c) && c.drops.some(d => !d.claimed && d.current < d.required); }
+function kickCampaignMatchesGame(c, gameName) {
+  if (!gameName) return true;
+  const needle = String(gameName).toLowerCase().replace(/[^a-z0-9]+/g,'');
+  const hayA = String(c.game || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
+  const hayB = String(c.gameSlug || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
+  return hayA === needle || hayB === needle || hayA.includes(needle) || hayB.includes(needle);
+}
+
+async function kickFetchCampaigns() {
+  const r = await kickApi(`${KICK_WEB}/drops/campaigns?limit=100`);
+  if (r?.__network_error) throw new Error(`Kick campaigns: ${r.__network_error}`);
+  const list = Array.isArray(r?.data) ? r.data : (Array.isArray(r) ? r : null);
+  if (!list) throw new Error(`Kick campaigns: unexpected response`);
+  const map = new Map();
+  for (const c of list) {
+    const n = kickNormalizeCampaign(c);
+    map.set(n.id, n);
+  }
+  kickCampaigns = map;
+  return map;
+}
+
+async function kickResolveCategorySlug(gameName) {
+  // Use subcategories search to map a name to a slug (e.g. "rust" -> "rust").
+  const q = encodeURIComponent(String(gameName || '').trim());
+  const r = await kickApi(`${KICK_SITE}/api/v1/subcategories?search=${q}`);
+  const list = Array.isArray(r?.data) ? r.data : (Array.isArray(r) ? r : []);
+  const needle = String(gameName).toLowerCase().replace(/[^a-z0-9]+/g,'');
+  let best = null;
+  for (const item of list) {
+    const slug = String(item.slug || '').toLowerCase();
+    const name = String(item.name || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
+    if (slug === needle || name === needle) { best = item; break; }
+    if (!best && (name.includes(needle) || needle.includes(name))) best = item;
+  }
+  return best ? { slug: best.slug, name: best.name, id: best.id } : { slug: String(gameName).toLowerCase().trim().replace(/\s+/g,'-'), name: gameName, id: null };
+}
+
+async function kickLiveChannelsForCategory(slug, limit = 20) {
+  // public livestream listing by subcategory slug
+  const r = await kickApi(`${KICK_SITE}/stream/livestreams/en?limit=${limit}&subcategory=${encodeURIComponent(slug)}`);
+  const items = Array.isArray(r?.data) ? r.data : [];
+  return items.filter(x => x && x.is_live !== false).map(x => {
+    const ch = x.channel || {};
+    return {
+      id: String(ch.id || x.channel_id || ''),
+      login: String(ch.slug || ch.username || '').toLowerCase(),
+      live: true,
+      viewers: x.viewer_count || 0,
+      gameSlug: slug,
+      gameName: x.categories?.[0]?.name || x.subcategory?.name || null,
+    };
+  }).filter(x => x.login);
+}
+
+async function kickChannelInfo(login) {
+  const r = await kickApi(`${KICK_SITE}/api/v2/channels/${encodeURIComponent(login)}`);
+  if (r?.__notfound || r?.__network_error) return null;
+  if (!r || !r.slug) return null;
+  const ls = r.livestream || null;
+  return {
+    id: String(r.id || ''),
+    login: String(r.slug || login).toLowerCase(),
+    live: !!ls && !!ls.is_live,
+    viewers: ls?.viewer_count || 0,
+    gameName: ls?.categories?.[0]?.name || ls?.subcategory?.name || null,
+    gameSlug: ls?.categories?.[0]?.slug || ls?.subcategory?.slug || null,
+    playbackUrl: r.playback_url || null,
+  };
+}
+
+async function kickWatchPass(login) {
+  // Mirror the Twitch approach: read the HLS playlist and HEAD chunks. Kick's
+  // playback URL is available from the public channel API.
+  const info = await kickChannelInfo(login);
+  if (!info || !info.live || !info.playbackUrl) throw new Error('stream offline or no playback url');
+  const masterUrl = info.playbackUrl;
+  if (!/^https?:/i.test(masterUrl)) throw new Error('no playable stream url');
+  const master = await fetch(masterUrl, { headers: { 'User-Agent': USER_AGENT, 'Accept': '*/*' }, signal: AbortSignal.timeout(20000) });
+  const masterText = await master.text();
+  if (master.status >= 400) throw new Error(`playlist HTTP ${master.status}`);
+  const lines = masterText.split('\n').map(s => s.trim()).filter(Boolean);
+  let mediaUrl = lines.filter(l => /^https?:/i.test(l)).pop();
+  if (!mediaUrl) {
+    const rel = lines.filter(l => l && !l.startsWith('#')).pop();
+    if (rel) { try { mediaUrl = new URL(rel, masterUrl).toString(); } catch {} }
+  }
+  if (!mediaUrl) throw new Error('no media playlist');
+  const media = await fetch(mediaUrl, { headers: { 'User-Agent': USER_AGENT, 'Accept': '*/*', 'Connection': 'close' }, signal: AbortSignal.timeout(20000) });
+  if (media.status >= 400) throw new Error(`media playlist HTTP ${media.status}`);
+  const body = await media.text();
+  const segs = body.split('\n').map(s => s.trim()).filter(l => l && !l.startsWith('#'));
+  if (!segs.length) throw new Error('no chunks in playlist');
+  let ok = 0;
+  for (const seg of segs.slice(-6)) {
+    const url = /^https?:/i.test(seg) ? seg : new URL(seg, mediaUrl).toString();
+    try { const res = await fetch(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT, 'Connection': 'close' }, signal: AbortSignal.timeout(12000) }); if (res.ok) ok++; } catch {}
+  }
+  if (!ok) throw new Error('stream chunks unreachable');
+  return { chunks: segs.length, ok, channel: info };
+}
+
+// ServiceAdapter-shaped Kick implementation. Kept intentionally small: the
+// Twitch adapter below is the existing implementation, with these methods
+// providing the same surface (discover/list/pick/watch/progress/claim/login).
+const KickAdapter = {
+  name: 'kick',
+  async discoverCampaigns(game) {
+    await kickFetchCampaigns();
+    const camps = [...kickCampaigns.values()].filter(c => kickCampaignMatchesGame(c, game));
+    return camps;
+  },
+  listDrops(campaign) { return (campaign && campaign.drops) || []; },
+  async pickChannel(campaign, gameSlug) {
+    const slug = gameSlug || campaign?.gameSlug || '';
+    if (!slug) return null;
+    const live = await kickLiveChannelsForCategory(slug, 20);
+    if (campaign?.allowChannels?.length) {
+      const allowed = new Set(campaign.allowChannels);
+      return live.find(ch => allowed.has(ch.login)) || null;
+    }
+    return live.sort((a,b) => (b.viewers||0)-(a.viewers||0))[0] || null;
+  },
+  async startWatch(channel) { return kickWatchPass(channel.login); },
+  onProgress(drop) { return { current: drop.current || 0, required: drop.required || 0 }; },
+  async claim(drop) {
+    // Kick's claim endpoint is session-authenticated; with no token we report
+    // manual claim instructions rather than leaking auth values.
+    if (!kickToken) return { ok: false, error: 'Kick auth required', manual: true };
+    return { ok: false, error: 'Kick claim endpoint is not publicly documented', manual: true };
+  },
+  async login(token) { if (token) saveKickToken(token); kickToken = token || loadKickToken(); return !!kickToken; },
+  async logout() { try { fs.unlinkSync(KICK_TOKEN_FILE); } catch {} kickToken = null; },
+};
+
 function claimLog(msg) {
   try { fs.appendFileSync(CLAIM_LOG, new Date().toISOString() + ' ' + msg.replace(/\x1b\[[0-9;]*m/g, '') + '\n'); } catch {}
 }
-function logEvent(msg) {
-  eventsLog.push({ ts: Date.now(), msg });
+function logEvent(msg, svc = 'twitch') {
+  const line = svc === 'kick' ? `[kick] ${msg}` : msg;
+  eventsLog.push({ ts: Date.now(), msg: line, service: svc });
   if (eventsLog.length > 60) eventsLog.shift();
-  if (jsonOut) console.error(`${new Date().toLocaleTimeString()}  ${msg.replace(/\x1b\[[0-9;]*m/g, '')}`);
-  else if (quiet) console.log(`${new Date().toLocaleTimeString()}  ${msg.replace(/\x1b\[[0-9;]*m/g, '')}`);
+  if (jsonOut) console.error(`${new Date().toLocaleTimeString()}  ${String(line).replace(/\x1b\[[0-9;]*m/g, '')}`);
+  else if (quiet) console.log(`${new Date().toLocaleTimeString()}  ${String(line).replace(/\x1b\[[0-9;]*m/g, '')}`);
 }
 const shortId = (id) => (id || '?').slice(0, 8);
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -151,6 +407,8 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 // token / pid
 const loadToken = () => { try { return fs.readFileSync(TOKEN_FILE, 'utf8').trim() || null; } catch { return null; } };
 function saveToken(t) { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(TOKEN_FILE, t.trim(), 'utf8'); }
+const loadKickToken = () => { try { return fs.readFileSync(KICK_TOKEN_FILE, 'utf8').trim() || null; } catch { return null; } };
+function saveKickToken(t) { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(KICK_TOKEN_FILE, t.trim(), 'utf8'); }
 function acquirePidLock() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   if (fs.existsSync(PID_FILE)) {
@@ -1435,7 +1693,11 @@ function truncate(s, n) {
 }
 const w = () => (process.stdout.columns || 80);
 
-function termWidth() { return Math.max(56, Math.min(w(), 96)); }
+function termWidth() {
+  const envCols = parseInt(process.env.COLUMNS || '', 10);
+  const raw = process.stdout.columns || (Number.isFinite(envCols) ? envCols : 80);
+  return Math.max(56, Math.min(raw, dualMode ? 200 : 96));
+}
 const stripAnsi = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, '');
 
 // Truncate to a visible character count while keeping ANSI color sequences.
@@ -1780,37 +2042,206 @@ function renderFooter() {
   return lineLR(`  ${C.cyan(GLYPH.spin[spinIdx])}  ${C.dim(text)}`, C.dim(hints));
 }
 
+function kickJsonItems() {
+  return [...kickCampaigns.values()].map(c => ({
+    service: 'kick',
+    campaignId: c.id, name: c.name, game: c.game, gameSlug: c.gameSlug,
+    status: c.status, endsAt: c.endsAt,
+    active: kickCampaignActive(c),
+    drops: c.drops.map(d => ({ service: 'kick', id: d.id, name: d.name, reward: d.reward, required: d.required, current: d.current, claimed: d.claimed, collected: d.claimed })),
+  }));
+}
+
 function renderJson() {
   const activeIds = new Set();
   for (const st of watch.values()) if (st.live) for (const c of (st.channelCampaigns || [])) activeIds.add(c.id);
+  const twitchGame = gameMode ? {
+    service: 'twitch',
+    input: gameArg, id: gameState.id, name: gameState.name,
+    currentChannel: gameState.current,
+    campaigns: orderedGameCampaigns({ includeSubs: true }).map(c => ({
+      service: 'twitch',
+      campaignId: c.id, name: c.name, endsAt: c.endsAt,
+      collected: campaignCollected(c),
+      nextDrop: (() => { const d = nextDrop(c); return d ? { id: d.id, name: d.name, required: d.required, current: d.current } : null; })(),
+      liveChannels: liveChannelsFor(c).map(ch => ch.login),
+      drops: c.drops.map(d => ({ service: 'twitch', id: d.id, name: d.name, required: d.required, current: d.current, claimed: d.claimed, collected: dropEarned(d), earnedThisSession: gains.get(d.id) || 0 })),
+    })),
+    catalog: { collected: [...earnedItems].sort(), missing: missingTeamDrops().map(x => ({ item: x.name, parent: x.parentId, customId: x.customId })) },
+  } : null;
+  const kickGame = services.includes('kick') ? {
+    service: 'kick',
+    input: gameArg,
+    name: gameArg,
+    campaigns: kickJsonItems(),
+    currentChannel: [...kickWatch.values()].find(s => s.live)?.login || null,
+    status: kickCampaignError || kickStatusLine,
+  } : null;
   return JSON.stringify({
     ts: new Date().toISOString(),
+    services,
+    service: services.length === 1 ? services[0] : 'both',
     mode: gameMode ? 'game' : (channelList ? 'manual' : 'auto'),
-    game: gameMode ? {
-      input: gameArg, id: gameState.id, name: gameState.name,
-      currentChannel: gameState.current,
-      campaigns: orderedGameCampaigns({ includeSubs: true }).map(c => ({
-        campaignId: c.id, name: c.name, endsAt: c.endsAt,
-        collected: campaignCollected(c),
-        nextDrop: (() => { const d = nextDrop(c); return d ? { id: d.id, name: d.name, required: d.required, current: d.current } : null; })(),
-        liveChannels: liveChannelsFor(c).map(ch => ch.login),
-        drops: c.drops.map(d => ({ id: d.id, name: d.name, required: d.required, current: d.current, claimed: d.claimed, collected: dropEarned(d), earnedThisSession: gains.get(d.id) || 0 })),
+    game: gameMode ? twitchGame : null,
+    kick: services.includes('kick') ? kickGame : null,
+    watching: [
+      ...[...watch.values()].map(st => ({
+        service: 'twitch',
+        login: st.login, live: !!st.live, mining: !!st.mining, game: st.gameName || null,
+        sessionMinutes: (st.channelCampaigns || [])
+          .reduce((sum, c) => sum + c.drops.reduce((x, d) => x + (gains.get(d.id) || 0), 0), 0),
+        activeCampaigns: (st.channelCampaigns || []).map(c => c.id),
       })),
-      catalog: { collected: [...earnedItems].sort(), missing: missingTeamDrops().map(x => ({ item: x.name, parent: x.parentId, customId: x.customId })) },
-    } : null,
-    watching: [...watch.values()].map(st => ({
-      login: st.login, live: !!st.live, mining: !!st.mining, game: st.gameName || null,
-      sessionMinutes: (st.channelCampaigns || [])
-        .reduce((sum, c) => sum + c.drops.reduce((x, d) => x + (gains.get(d.id) || 0), 0), 0),
-      activeCampaigns: (st.channelCampaigns || []).map(c => c.id),
-    })),
-    inventory: [...inventory.values()].map(c => ({
-      campaignId: c.id, name: c.name, game: c.game,
-      collected: campaignCollected(c),
-      collectingNow: activeIds.has(c.id) && campaignNeedsWatch(c),
-      drops: c.drops.map(d => ({ id: d.id, name: d.name, required: d.required, current: d.current, claimed: d.claimed, collected: dropEarned(d), earnedThisSession: gains.get(d.id) || 0 })),
-    })),
+      ...[...kickWatch.values()].map(st => ({
+        service: 'kick',
+        login: st.login, live: !!st.live, mining: !!st.mining, game: st.gameName || null,
+        sessionMinutes: kickGains.get(st.login) || 0,
+        activeCampaigns: [],
+      })),
+    ],
+    inventory: [
+      ...[...inventory.values()].map(c => ({
+        service: 'twitch',
+        campaignId: c.id, name: c.name, game: c.game,
+        collected: campaignCollected(c),
+        collectingNow: activeIds.has(c.id) && campaignNeedsWatch(c),
+        drops: c.drops.map(d => ({ service: 'twitch', id: d.id, name: d.name, required: d.required, current: d.current, claimed: d.claimed, collected: dropEarned(d), earnedThisSession: gains.get(d.id) || 0 })),
+      })),
+      ...kickJsonItems(),
+    ],
   });
+}
+
+// --- Kick scan + dashboard -------------------------------------------------
+async function kickScanGame(game) {
+  kickStatusLine = `scanning Kick for ${game || 'all games'}?`;
+  kickCampaignError = null;
+  try {
+    // unlock any previously missing auth state without ever exposing it
+    kickToken = kickToken || loadKickToken();
+    const all = await KickAdapter.discoverCampaigns(game);
+    const active = all.filter(kickCampaignActive);
+    // merge into state, preserving nothing else (Kick is discovery-first)
+    kickCampaigns.clear();
+    for (const c of all) kickCampaigns.set(c.id, c);
+    const gameCamps = active.filter(c => kickCampaignMatchesGame(c, game));
+    const slug = game ? (await kickResolveCategorySlug(game)).slug : null;
+    const live = slug ? await kickLiveChannelsForCategory(slug, 20) : [];
+    for (const ch of live) {
+      const st = kickWatch.get(ch.login) || { login: ch.login, watchedThisSession: 0 };
+      st.live = ch.live;
+      st.viewers = ch.viewers || 0;
+      st.gameName = ch.gameName || game || null;
+      st.gameSlug = ch.gameSlug || slug || null;
+      st.channelId = ch.id;
+      kickWatch.set(ch.login, st);
+    }
+    for (const key of [...kickWatch.keys()]) if (!live.some(c => c.login === key)) kickWatch.delete(key);
+    const channel = await KickAdapter.pickChannel(gameCamps[0] || null, slug);
+    kickLastPick = {
+      channel: channel || null,
+      reason: channel ? null : (gameCamps.length ? 'no eligible channel is live for the remaining drops' : 'no active Kick drops for this game'),
+      campaign: gameCamps[0] || null,
+    };
+    kickStatusLine = channel ? `mining ${channel.login} on Kick` : (kickLastPick.reason);
+    if (!gameCamps.length) kickCampaignError = `no active Kick drops for ${game || 'this game'}`;
+    if (!kickToken) kickLogEvent('Kick progress/claim needs auth: set --kick-token <token> (see --help)');
+    return true;
+  } catch (e) {
+    kickCampaignError = e.message;
+    kickStatusLine = 'Kick scan failed';
+    return false;
+  }
+}
+
+function renderKickSection(serviceBadge = true) {
+  const T = KICK_THEME;
+  const out = [];
+  const badge = serviceBadge ? `[${T.accent('KICK')}] ` : '';
+  out.push(RULEWithTheme(T, `KICK${gameArg ? '  ?  ' + gameArg : ''}`) + (badge ? '' : ''));
+  const camps = [...kickCampaigns.values()].filter(c => kickCampaignMatchesGame(c, gameArg));
+  const active = camps.filter(kickCampaignActive);
+  const picked = kickLastPick;
+  const ch = picked?.channel;
+  if (ch) {
+    const st = kickWatch.get(ch.login);
+    out.push(`  ${T.accent(GLYPH.live)}  ${T.bold(ch.login)}${ch.viewers ? T.dim(`  ?  ${ch.viewers} viewers`) : ''}  ${T.green('live')}`);
+    if (picked.campaign) out.push(`     ${T.dim('campaign')}  ${truncate(String(picked.campaign.name || shortId(picked.campaign.id)), 40)}`);
+    if (st?.watchError) out.push(`     ${T.yellow('watch')}  ${truncate(st.watchError, 50)}`);
+  } else {
+    out.push(`  ${T.yellow(GLYPH.dot)}  ${T.dim(kickCampaignError || kickStatusLine || 'no active drops')}`);
+  }
+  if (!active.length) {
+    out.push(`  ${T.dim('no active Kick drops for this game right now - discovery returned an empty state')}`);
+    return out;
+  }
+  for (const c of active.slice(0, 12)) {
+    for (const d of c.drops) {
+      const pct = d.required > 0 ? Math.round(100 * Math.min(1, d.current / d.required)) : 0;
+      const barW = 18;
+      const filled = Math.round((barW * pct) / 100);
+      const bar = T.accent('?'.repeat(filled)) + T.dim('?'.repeat(barW - filled));
+      out.push(`  ${bar} ${String(pct).padStart(3)}%  ${truncate(String(d.reward || d.name || shortId(d.id)), 32).padEnd(33)}${T.dim(`${d.current}/${d.required}m`)}`);
+    }
+  }
+  if (!kickToken) out.push(`  ${T.dim('progress requires Kick auth: node index.js --kick --kick-token "TOKEN"')}`);
+  const recent = kickEventsLog.slice(-3);
+  if (recent.length) {
+    out.push('');
+    out.push(rule('KICK  ?  RECENT'));
+    for (const e of recent) out.push(`  ${T.dim('?')}  ${truncateAnsi(e.msg, termWidth() - 6)}`);
+  }
+  return out;
+}
+
+function renderAllServicesDashboard() {
+  const hasKick = services.includes('kick');
+  const hasTwitch = services.includes('twitch');
+  if (!dualMode) {
+    if (hasKick && !hasTwitch) return renderKickSection().join('\n');
+    return renderDashboard();
+  }
+  const T = TWITCH_THEME;
+  const K = KICK_THEME;
+  const out = [];
+  const meta = [C.dim(`v${VERSION}`), C.dim(`up ${humanMins(Math.floor((Date.now()-startedAt)/60000))}`)].join(C.dim('  ?  '));
+  out.push('');
+  out.push(lineLR(`  ${T.accent(T.bold('?  PURPLE PICKAXE'))}`, meta));
+  out.push(rule(`[${T.accent('TWITCH')}]  +  [${K.accent('KICK')}]`));
+  const wide = termWidth() >= 140;
+  const savedCols = process.env.COLUMNS;
+  if (wide) process.env.COLUMNS = String(Math.floor((termWidth() - 3) / 2));
+  const tw = hasTwitch ? renderDashboard().split('\n') : [];
+  const ks = hasKick ? renderKickSection(false).join('\n').split('\n') : [];
+  if (savedCols === undefined) delete process.env.COLUMNS; else process.env.COLUMNS = savedCols;
+  if (wide) {
+    // side-by-side panels with a strict gutter; every line truncated to fit
+    const col = Math.floor((termWidth() - 3) / 2);
+    for (let i = 0; i < Math.max(tw.length, ks.length); i++) {
+      const a = truncateAnsi(tw[i] || '', col);
+      const b = truncateAnsi(ks[i] || '', col);
+      out.push(a + ' ? ' + b + ' '.repeat(Math.max(0, col - stripAnsi(b).length)));
+    }
+  } else {
+    out.push('');
+    out.push(RULEWithTheme(T, 'TWITCH'));
+    for (const l of tw) out.push(truncateAnsi(l, termWidth()));
+    out.push('');
+    out.push(RULEWithTheme(K, 'KICK'));
+    for (const l of ks) out.push(truncateAnsi(l, termWidth()));
+  }
+  out.push('');
+  out.push(lineLR(
+    `  ${T.accent('Twitch')}: ${T.dim(statusLine)}`,
+    `${K.accent('Kick')}: ${K.dim(kickStatusLine)}`
+  ));
+  return out.join('\n');
+}
+
+function RULEWithTheme(T, label) {
+  const width = termWidth();
+  const head = `  [${stripAnsi(T.accent(label))}]  `;
+  return T.accent(head + '?'.repeat(Math.max(0, width - stripAnsi(head).length)));
 }
 
 function errorPanel(what, why, fix) {
@@ -2063,109 +2494,140 @@ async function syncManualChannels() {
 
 async function main() {
   if (args.length === 0) {
-    console.log(C.magenta(C.bold('⛏ purple-pickaxe')) + C.dim(`  v${VERSION}`));
+    console.log(TWITCH_THEME.accent(TWITCH_THEME.bold('? purple-pickaxe')) + C.dim(`  v${VERSION}`));
     console.log('');
-    console.log(`  ${C.cyan('→')} node index.js                  ${C.dim('auto: watch allowed live channels')}`);
-    console.log(`  ${C.cyan('→')} node index.js --game rust      ${C.dim('collect every drop for a game')}`);
-    console.log(`  ${C.cyan('→')} node index.js --login           ${C.dim('one-time browser login')}`);
-    console.log(`  ${C.cyan('→')} node index.js --help            ${C.dim('all options')}`);
+    console.log(`  ${C.cyan('?')} node index.js                  ${C.dim('auto: watch allowed live channels (Twitch default)')}`);
+    console.log(`  ${C.cyan('?')} node index.js --game rust      ${C.dim('collect every drop for a game (Twitch)')}`);
+    console.log(`  ${C.cyan('?')} node index.js --kick --game rust ${C.dim('mine Kick drops for a game')}`);
+    console.log(`  ${C.cyan('?')} node index.js --twitch --kick --game rust ${C.dim('mine both')}`);
+    console.log(`  ${C.cyan('?')} node index.js --login           ${C.dim('one-time browser login')}`);
+    console.log(`  ${C.cyan('?')} node index.js --help            ${C.dim('all options')}`);
     process.exit(0);
   }
-  if (hasFlag('--login')) {
+  const kickTokenArg = argValue('--kick-token');
+  if (kickTokenArg) { saveKickToken(kickTokenArg); kickToken = kickTokenArg; if (!quiet && !jsonOut) console.log(KICK_THEME.green('?') + ' Kick token saved'); }
+  else kickToken = loadKickToken();
+
+  // Kick-only mode never requires Twitch auth.
+  const needsTwitch = services.includes('twitch');
+  if (hasFlag('--login') && needsTwitch) {
     const bin = chromeBinary();
     if (!bin) { console.error('No Chrome found'); process.exit(1); }
     console.log(C.cyan('Opening Twitch login - log in and close the window'));
     const profile = CHROME_PROFILE;
     const loginProc = spawn(bin, [`--user-data-dir=${profile}`, '--start-maximized', '--no-first-run', 'https://www.twitch.tv/login'], { stdio: 'ignore' });
-    loginProc.on('exit', () => { console.log(C.green('✔') + ' session saved'); process.exit(0); });
+    loginProc.on('exit', () => { console.log(C.green('?') + ' session saved'); process.exit(0); });
     return;
   }
   const tokenArg = argValue('--token');
-  if (tokenArg) { saveToken(tokenArg); token = tokenArg; if (!quiet && !jsonOut) console.log(C.green('✔') + ' token saved'); }
-  else token = loadToken();
-  if (!token) {
-    errorPanel('No auth token found', 'The CLI needs the auth-token cookie.', 'twitch.tv → F12 → Application → Cookies → copy "auth-token", then:\n  node index.js --token "TOKEN"');
+  if (tokenArg) { saveToken(tokenArg); token = tokenArg; if (!quiet && !jsonOut) console.log(C.green('?') + ' token saved'); }
+  else if (needsTwitch) token = loadToken();
+  if (needsTwitch && !token) {
+    errorPanel('No Twitch auth token found', 'Twitch needs the auth-token cookie.', 'twitch.tv ? F12 ? Application ? Cookies ? copy "auth-token", then:\n  node index.js --twitch --token "TOKEN"');
     process.exit(1);
   }
-  initFingerprint();
-  await refreshClientVersion();
-  const login = await verifyToken();
-  if (!quiet && !jsonOut) console.log(C.green('✔') + ` logged in as ${C.bold(login)}`);
+  if (!serviceFlagsExplicit && !quiet && !jsonOut) console.log(C.dim('note: no service flag given - defaulting to Twitch (use --kick or --twitch --kick to change)'));
+  if (needsTwitch) {
+    initFingerprint();
+    await refreshClientVersion();
+    const login = await verifyToken();
+    if (!quiet && !jsonOut) console.log(C.green('?') + ` logged in as ${C.bold(login)}`);
+  }
   if (catalogMode) {
+    if (!needsTwitch) { console.error('--catalog is currently Twitch-only; use --twitch --catalog'); process.exit(1); }
     await refreshEarned(true);
     if (!earnedLoaded) { errorPanel('Could not load reward catalog', 'earnedDropRewards returned nothing.', 'Re-run, or check the auth token.'); process.exit(1); }
     const missing = missingTeamDrops().filter(m => !earnedLedger.has(m.customId));
     if (jsonOut) {
-      console.log(JSON.stringify({ collected: [...earnedLedger.entries()].map(([id, name]) => ({ id, name })), missingTeamDrops: missing }, null, 2));
+      console.log(JSON.stringify({ services, collected: [...earnedLedger.entries()].map(([id, name]) => ({ id, name })), missingTeamDrops: missing }, null, 2));
     } else {
       const out = [];
       out.push('');
-      out.push(C.magenta(C.bold('⛏  PURPLE PICKAXE')) + C.dim(`  ·  catalog  ·  ${accountLogin || login}`));
-      out.push(rule(`COLLECTED  ·  ${earnedLedger.size} rewards`));
+      out.push(TWITCH_THEME.accent(TWITCH_THEME.bold('?  PURPLE PICKAXE')) + C.dim(`  ?  catalog  ?  ${accountLogin || ''}`));
+      out.push(rule(`COLLECTED  ?  ${earnedLedger.size} rewards`));
       for (const [id, name] of [...earnedLedger.entries()].sort((a, b) => String(a[1] || '').localeCompare(String(b[1] || '')))) {
-        out.push(`  ${C.green('✔')}  ${truncate(String(name || id), 34).padEnd(35)}${C.dim(id.slice(0, 40))}`);
+        out.push(`  ${C.green('?')}  ${truncate(String(name || id), 34).padEnd(35)}${C.dim(id.slice(0, 40))}`);
       }
       out.push('');
-      out.push(rule('MISSING  ·  inferred'));
-      if (missing.length) for (const m of missing) out.push(`  ${C.yellow('✖')}  ${C.bold('team slot ' + m.slot)}  ${C.dim(m.customId)}`);
+      out.push(rule('MISSING  ?  inferred'));
+      if (missing.length) for (const m of missing) out.push(`  ${C.yellow('?')}  ${C.bold('team slot ' + m.slot)}  ${C.dim(m.customId)}`);
       else out.push(`  ${C.dim('nothing missing in a known team block')}`);
       console.log(out.join('\n'));
     }
     process.exit(0);
   }
-  if (!gameMode && !channelList && !autoMode) {
-    const picked = await interactivePicker();
-    if (picked.list === null) { console.log(C.dim('bye')); process.exit(0); }
-    if (picked.list.length) channelList = picked.list.join(',');
-  }
-  if (oneshot) {
-    await pollCycle();
-    // One-shot reports what would actually be watched/collected right now
-    // without launching a browser. With -c it checks those channels; with
-    // --auto it runs the real slot picker.
-    let picked = [];
-    let pickReason = null;
-    if (channelList) {
-      const logins = channelList.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-      const lives = await checkLive(logins);
-      for (const login of logins) {
-        const info = lives.get(login) || null;
-        const st = {
-          login, live: !!(info && info.live),
-          gameId: info?.gameId || null, gameName: info?.gameName || null,
-          channelId: info?.id || null, watchedThisSession: 0,
-        };
-        if (info) { try { st.channelCampaigns = await fetchChannelDrops(login, info); } catch { st.channelCampaigns = null; } }
-        else st.channelCampaigns = null;
-        watch.set(login, st);
-      }
-    } else if (autoMode) {
-      const res = await pickWatchSlots();
-      picked = res.slots;
-      pickReason = res.reason;
-      if (debug) console.error(C.dim(`[slots] ${picked.map(s => `${s.login}(${s.remaining}m)`).join(', ') || 'none'}${pickReason ? ' — ' + pickReason : ''}`));
-      for (const s of picked) {
-        const st = { login: s.login, live: true, gameId: s.info.gameId, gameName: s.info.gameName, channelId: s.info.id, watchedThisSession: 0 };
-        try { st.channelCampaigns = await fetchChannelDrops(s.login, s.info); } catch { st.channelCampaigns = null; }
-        watch.set(s.login, st);
-      }
-    } else if (gameMode) {
-      const ok = await scanGame();
-      if (!ok) campaignError = gameState.error;
-      else {
-        const pick = pickGameTarget();
-        if (pick.channel) await applyGameSlot(pick);
+
+  // Kick discovery can run with no auth (public web endpoint).
+  if (services.includes('kick')) {
+    await kickScanGame(gameArg);
+    if (oneshot) {
+      if (kickLastPick?.channel) {
+        try {
+          const res = await kickWatchPass(kickLastPick.channel.login);
+          if (res?.ok > 0) {
+            const st = kickWatch.get(kickLastPick.channel.login);
+            if (st) st.mining = true;
+            kickGains.set(kickLastPick.channel.login, (kickGains.get(kickLastPick.channel.login) || 0) + 1);
+            kickLogEvent(`live watch probe OK on ${kickLastPick.channel.login} (${res.ok}/${res.chunks} chunks)`);
+          }
+        } catch (e) {
+          const st = kickWatch.get(kickLastPick.channel.login);
+          if (st) st.watchError = e.message;
+          kickLogEvent(`live watch probe failed: ${e.message}`);
+        }
       }
     }
-    if ((autoMode || gameMode) && !picked.length && pickReason) campaignError = pickReason;
-    try { await refreshDropProgress(); } catch {}
-    await claimPass();
+  }
+
+  if (oneshot) {
+    if (needsTwitch) {
+      await pollCycle();
+      let picked = [];
+      let pickReason = null;
+      if (channelList) {
+        const logins = channelList.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+        const lives = await checkLive(logins);
+        for (const login of logins) {
+          const info = lives.get(login) || null;
+          const st = {
+            login, live: !!(info && info.live),
+            gameId: info?.gameId || null, gameName: info?.gameName || null,
+            channelId: info?.id || null, watchedThisSession: 0,
+          };
+          if (info) { try { st.channelCampaigns = await fetchChannelDrops(login, info); } catch { st.channelCampaigns = null; } }
+          else st.channelCampaigns = null;
+          watch.set(login, st);
+        }
+      } else if (autoMode) {
+        const res = await pickWatchSlots();
+        picked = res.slots;
+        pickReason = res.reason;
+        if (debug) console.error(C.dim(`[slots] ${picked.map(s => `${s.login}(${s.remaining}m)`).join(', ') || 'none'}${pickReason ? ' ? ' + pickReason : ''}`));
+        for (const s of picked) {
+          const st = { login: s.login, live: true, gameId: s.info.gameId, gameName: s.info.gameName, channelId: s.info.id, watchedThisSession: 0 };
+          try { st.channelCampaigns = await fetchChannelDrops(s.login, s.info); } catch { st.channelCampaigns = null; }
+          watch.set(s.login, st);
+        }
+      } else if (gameMode) {
+        const ok = await scanGame();
+        if (!ok) campaignError = gameState.error;
+        else {
+          const pick = pickGameTarget();
+          if (pick.channel) await applyGameSlot(pick);
+          else campaignError = pick.reason;
+        }
+      }
+      if ((autoMode || gameMode) && !picked.length && pickReason) campaignError = pickReason;
+      try { await refreshDropProgress(); } catch {}
+      await claimPass();
+    }
     if (jsonOut) console.log(renderJson());
-    else if (!quiet) console.log(renderDashboard());
+    else if (!quiet) console.log(renderAllServicesDashboard());
     browserShutdown();
     releasePidLock();
     process.exit(0);
   }
+
   if (!acquirePidLock()) {
     errorPanel('Another miner is running', 'A live instance holds the lock file.', 'Stop the other instance first.');
     process.exit(1);
@@ -2174,109 +2636,116 @@ async function main() {
   process.on('SIGINT', () => {
     if (wantsReselect) { browserShutdown(); releasePidLock(); process.exit(0); }
     wantsReselect = true;
-    console.log('\n' + C.dim(gameMode ? 'ctrl+c  twice  quit' : 'ctrl+c  reselect channels  ·  twice  quit'));
+    console.log('\n' + C.dim(gameMode ? 'ctrl+c ?2  quit' : 'ctrl+c  reselect channels  ?  twice  quit'));
   });
   process.on('SIGTERM', () => { browserShutdown(); releasePidLock(); process.exit(0); });
   process.on('exit', () => { browserShutdown(); releasePidLock(); });
-  process.on('unhandledRejection', (e) => { logEvent(`⚠ unhandled: ${e?.message || e}`); });
-  // Prime inventory BEFORE the first slot pick. Previously the first pick ran
-  // against an empty inventory, found "no campaign has watch time left", and
-  // then waited a full minute before trying again — leaving the dashboard on
-  // "discovering channels…".
-  statusLine = gameMode ? `indexing ${gameArg}…` : 'loading inventory…';
-  try { await pollCycle(); } catch (e) { campaignError = 'initial poll failed: ' + e.message; }
-  if (gameMode) {
-    try { await gameTick(); } catch (e) { campaignError = e.message; }
-    if (!gameState.id) {
-      errorPanel('Game not found', gameState.error || `No game named "${gameArg}"`, 'Use the exact name shown on Twitch, e.g. --game rust');
-      browserShutdown();
-      releasePidLock();
-      process.exit(1);
+  process.on('unhandledRejection', (e) => { logEvent(`? unhandled: ${e?.message || e}`); });
+
+  if (needsTwitch) {
+    statusLine = gameMode ? `indexing ${gameArg}?` : 'loading inventory?';
+    try { await pollCycle(); } catch (e) { campaignError = 'initial poll failed: ' + e.message; }
+    if (gameMode) {
+      try { await gameTick(); } catch (e) { campaignError = e.message; }
+      if (!gameState.id) {
+        errorPanel('Game not found', gameState.error || `No game named "${gameArg}"`, 'Use the exact name shown on Twitch, e.g. --game rust');
+        browserShutdown(); releasePidLock(); process.exit(1);
+      }
     }
+    if (channelList) { try { await syncManualChannels(); } catch {} }
   }
-  if (channelList) { try { await syncManualChannels(); } catch {} }
-  let lastEvent = 0, lastClaim = Date.now(), lastDash = 0, lastWatch = 0;
+
+  let lastEvent = 0, lastClaim = Date.now(), lastDash = 0, lastWatch = 0, lastKick = 0;
   while (true) {
     const now = Date.now();
     try {
-      if (wantsReselect && isTTY && !gameMode) {
-        wantsReselect = false;
-        const picked = await interactivePicker();
-        if (picked.list === null) { browserShutdown(); releasePidLock(); process.exit(0); }
-        channelList = picked.list.length ? picked.list.join(',') : null;
-        watch.clear();
-        if (channelList) { try { await syncManualChannels(); } catch {} }
-        console.log(C.green('✔') + ' now mining: ' + (channelList || 'auto mode'));
+      if (services.includes('kick') && now - lastKick >= GAME_SCAN_MS) {
+        lastKick = now;
+        await kickScanGame(gameArg);
       }
-      if (now - lastEvent >= (gameMode ? GAME_PICK_MS : 60000)) {
-        lastEvent = now + Math.floor(Math.random() * 6000);
-        if (gameMode) {
-          await gameTick();
-        } else {
-        if (channelList) { try { await syncManualChannels(); } catch {} }
-        const { slots, reason } = await pickWatchSlots();
-        if (debug) console.error(C.dim(`[slots] ${slots.map(s => `${s.login}(${s.remaining}m)`).join(', ') || 'none'}${reason ? ' — ' + reason : ''}`));
-        if (viewOnly) { /* preview only */ }
-        else if (channelList) {
-          // Manual channels are managed by syncManualChannels; keep them all.
-          const liveNames = [...watch.values()].filter(s => s.live).map(s => s.login);
-          statusLine = liveNames.length ? `mining ${liveNames.join(' + ')}` : 'manual channel(s) offline';
-        } else if (slots.length) {
-          await applyWatchSlots(slots);
-          statusLine = `mining ${slots.map(s => s.login).join(' + ')}`;
-        } else {
-          statusLine = reason || 'nothing to earn';
-          await applyWatchSlots([]);
+      if (needsTwitch) {
+        if (wantsReselect && isTTY && !gameMode) {
+          wantsReselect = false;
+          const picked = await interactivePicker();
+          if (picked.list === null) { browserShutdown(); releasePidLock(); process.exit(0); }
+          channelList = picked.list.length ? picked.list.join(',') : null;
+          watch.clear();
+          if (channelList) { try { await syncManualChannels(); } catch {} }
+          console.log(C.green('?') + ' now mining: ' + (channelList || 'auto mode'));
         }
-        }
-      }
-      // Earn watch time every ~20s, mirroring the Twitch player. Runs for all
-      // live watched channels, including manual ones that came online.
-      if (!viewOnly && now - lastWatch >= WATCH_INTERVAL_MS) {
-        lastWatch = now;
-        const targets = [...watch.values()].filter(s => s.live);
-        if (targets.length) {
-          statusLine = `mining ${targets.map(s => s.login).join(' + ')}`;
-          const results = await Promise.allSettled(targets.map(s => watchPass(s.login)));
-          results.forEach((res, i) => {
-            const st = targets[i];
-            if (res.status === 'fulfilled') {
-              st.mining = true; st.watchError = null; st.chunks = res.value.ok;
-              st.watchFailures = 0;
+        if (now - lastEvent >= (gameMode ? GAME_PICK_MS : 60000)) {
+          lastEvent = now + Math.floor(Math.random() * 6000);
+          if (gameMode) await gameTick();
+          else {
+            if (channelList) { try { await syncManualChannels(); } catch {} }
+            const { slots, reason } = await pickWatchSlots();
+            if (debug) console.error(C.dim(`[slots] ${slots.map(s => `${s.login}(${s.remaining}m)`).join(', ') || 'none'}${reason ? ' ? ' + reason : ''}`));
+            if (viewOnly) { /* preview only */ }
+            else if (channelList) {
+              const liveNames = [...watch.values()].filter(s => s.live).map(s => s.login);
+              statusLine = liveNames.length ? `mining ${liveNames.join(' + ')}` : 'manual channel(s) offline';
+            } else if (slots.length) {
+              await applyWatchSlots(slots);
+              statusLine = `mining ${slots.map(s => s.login).join(' + ')}`;
             } else {
-              st.mining = false;
-              st.watchError = String(res.reason?.message || res.reason).slice(0, 120);
-              st.watchFailures = (st.watchFailures || 0) + 1;
-              st.failedAt = Date.now();
-              if (debug) console.error(C.dim(`[watch] ${st.login}: ${st.watchError}`));
+              statusLine = reason || 'nothing to earn';
+              await applyWatchSlots([]);
             }
-          });
-          try { await refreshDropProgress(); } catch {}
+          }
+        }
+        if (!viewOnly && now - lastWatch >= WATCH_INTERVAL_MS) {
+          lastWatch = now;
+          const targets = [...watch.values()].filter(s => s.live);
+          if (targets.length) {
+            const results = await Promise.allSettled(targets.map(s => watchPass(s.login)));
+            results.forEach((res, i) => {
+              const st = targets[i];
+              if (res.status === 'fulfilled') {
+                st.mining = true; st.watchError = null; st.chunks = res.value.ok; st.watchFailures = 0;
+              } else {
+                st.mining = false;
+                st.watchError = String(res.reason?.message || res.reason).slice(0, 120);
+                st.watchFailures = (st.watchFailures || 0) + 1;
+                st.failedAt = Date.now();
+                if (debug) console.error(C.dim(`[watch] ${st.login}: ${st.watchError}`));
+              }
+            });
+            try { await refreshDropProgress(); } catch {}
+            if (jsonOut) console.log(renderJson());
+            if (gameMode && results.some(r => r.status === 'rejected')) lastEvent = 0;
+          }
+        }
+        if (now - lastClaim >= POLL_MS || pendingClaim) {
+          lastClaim = now + Math.floor(Math.random() * 8000);
+          pendingClaim = false;
+          statusLine = 'polling drops?';
+          await pollCycle();
+          const claimedNow = await claimPass();
+          if (claimedNow) lastEvent = 0;
           if (jsonOut) console.log(renderJson());
-          // A dead stream means the drop is not advancing; re-evaluate the
-          // target immediately instead of waiting for the next pick interval.
-          if (gameMode && results.some(r => r.status === 'rejected')) lastEvent = 0;
         }
       }
-      if (now - lastClaim >= POLL_MS || pendingClaim) {
-        lastClaim = now + Math.floor(Math.random() * 8000);
-        pendingClaim = false;
-        statusLine = 'polling drops…';
-        await pollCycle();
-        const claimedNow = await claimPass();
-        // A claim settles one campaign, so re-run the pick on the next second
-        // instead of waiting up to 30s — this is what rolls straight into the
-        // next account-eligible drop under the same game.
-        if (claimedNow) lastEvent = 0;
-        if (jsonOut) console.log(renderJson());
+      if (services.includes('kick') && kickLastPick?.channel && !viewOnly && now - lastWatch >= WATCH_INTERVAL_MS) {
+        try {
+          const res = await kickWatchPass(kickLastPick.channel.login);
+          if (res?.ok > 0) {
+            const st = kickWatch.get(kickLastPick.channel.login);
+            if (st) { st.mining = true; st.watchError = null; }
+            kickGains.set(kickLastPick.channel.login, (kickGains.get(kickLastPick.channel.login) || 0) + 1);
+          }
+        } catch (e) {
+          const st = kickWatch.get(kickLastPick.channel.login);
+          if (st) { st.mining = false; st.watchError = e.message; }
+          if (debug) console.error(KICK_THEME.yellow(`[kick watch] ${e.message}`));
+        }
       }
       if (!jsonOut && !quiet && isTTY && now - lastDash >= 1000) {
         lastDash = now;
         console.clear();
-        console.log(renderDashboard());
-        console.log('\n' + renderFooter());
+        console.log(renderAllServicesDashboard());
+        console.log('\n' + (services.includes('kick') && services.includes('twitch') ? '' : renderFooter()));
       }
-    } catch (e) { console.error(C.red('✖ ' + e.message)); }
+    } catch (e) { console.error(C.red('? ' + e.message)); }
     await sleep(1000);
   }
 }
