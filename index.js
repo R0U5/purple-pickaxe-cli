@@ -229,7 +229,7 @@ const claimBackoff = new Map();
 const claimPrompted = new Map();
 let pendingClaim = false;
 let spinIdx = 0;
-let statusLine = 'starting?';
+let statusLine = 'starting…';
 let campaignError = null;
 let wantsReselect = false;
 const startedAt = Date.now();
@@ -2607,6 +2607,13 @@ async function kickPickChannelForGame(game) {
   if (picked) {
     info = await kickChannelInfo(picked.login);
     if (info) picked = { ...picked, ...info, login: info.login || picked.login };
+    // Normalize: the WS watch loop checks pick.channel.channelId + livestreamId.
+    // kickCampaignLivestreams gives `id` (channel id) and kickChannelInfo gives `id`,
+    // so expose them as channelId too (otherwise the loop thinks no channel is eligible).
+    if (picked) {
+      picked.channelId = String(picked.channelId || picked.id || info?.id || '');
+      if (picked.livestreamId) picked.livestreamId = String(picked.livestreamId);
+    }
   }
   // Eligibility: if category known, ensure live channel is in same category when info says so.
   if (picked && category?.slug && picked.gameSlug && String(picked.gameSlug).toLowerCase() !== String(category.slug).toLowerCase()) {
@@ -3094,13 +3101,13 @@ async function main() {
     } else {
       const out = [];
       out.push('');
-      out.push(TWITCH_THEME.accent(TWITCH_THEME.bold('?  PURPLE PICKAXE')) + C.dim(`  ?  catalog  ?  ${accountLogin || ''}`));
-      out.push(rule(`COLLECTED  ?  ${earnedLedger.size} rewards`));
+      out.push(TWITCH_THEME.accent(TWITCH_THEME.bold('⛏  PURPLE PICKAXE')) + C.dim(`  ·  catalog  ·  ${accountLogin || ''}`));
+      out.push(rule(`COLLECTED  ·  ${earnedLedger.size} rewards`));
       for (const [id, name] of [...earnedLedger.entries()].sort((a, b) => String(a[1] || '').localeCompare(String(b[1] || '')))) {
         out.push(`  ${C.green('?')}  ${truncate(String(name || id), 34).padEnd(35)}${C.dim(id.slice(0, 40))}`);
       }
       out.push('');
-      out.push(rule('MISSING  ?  inferred'));
+      out.push(rule('MISSING  ·  inferred'));
       if (missing.length) for (const m of missing) out.push(`  ${C.yellow('?')}  ${C.bold('team slot ' + m.slot)}  ${C.dim(m.customId)}`);
       else out.push(`  ${C.dim('nothing missing in a known team block')}`);
       console.log(out.join('\n'));
@@ -3194,14 +3201,14 @@ async function main() {
   process.on('SIGINT', () => { try { /* allow ctrl+c logic below */ } catch {}
     if (wantsReselect) { browserShutdown(); releasePidLock(); process.exit(0); }
     wantsReselect = true;
-    console.log('\n' + C.dim(gameMode ? 'ctrl+c ?2  quit' : 'ctrl+c  reselect channels  ?  twice  quit'));
+    console.log('\n' + C.dim(gameMode ? 'ctrl+c twice  quit' : 'ctrl+c  reselect channels  ·  twice  quit'));
   });
   process.on('SIGTERM', () => { try { kickWsStop(); } catch {} browserShutdown(); releasePidLock(); process.exit(0); });
   process.on('exit', () => { try { kickWsStop(); } catch {} browserShutdown(); releasePidLock(); });
   process.on('unhandledRejection', (e) => { logEvent(`? unhandled: ${e?.message || e}`); });
 
   if (needsTwitch) {
-    statusLine = gameMode ? `indexing ${gameArg}?` : 'loading inventory?';
+    statusLine = gameMode ? `indexing ${gameArg}…` : 'loading inventory…';
     try { await pollCycle(); } catch (e) { campaignError = 'initial poll failed: ' + e.message; }
     if (gameMode) {
       try { await gameTick(); } catch (e) { campaignError = e.message; }
@@ -3298,7 +3305,7 @@ async function main() {
         if (now - lastClaim >= POLL_MS || pendingClaim) {
           lastClaim = now + Math.floor(Math.random() * 8000);
           pendingClaim = false;
-          statusLine = 'polling drops?';
+          statusLine = 'polling drops…';
           await pollCycle();
           const claimedNow = await claimPass();
           if (claimedNow) lastEvent = 0;
