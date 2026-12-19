@@ -1,6 +1,6 @@
-﻿{
+{
   "name": "purple-pickaxe-cli",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "CLI tool to mine Twitch drops by channel or by game, without needing a browser open",
   "main": "index.js",
   "scripts": {
@@ -18,4 +18,3 @@
     "ws": "^8.23.2"
   }
 }
-

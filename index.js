@@ -1,14 +1,15 @@
 #!/usr/bin/env node
-// Purple Pickaxe CLI - Twitch Drop Miner (API-only, no browser)
+// Purple Pickaxe CLI - Twitch/Kick Drop Miner (API-only, no browser)
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 let WebSocket; try { WebSocket = require('ws'); } catch { WebSocket = null; }
 
-const VERSION = '1.11.0';
+const VERSION = '1.12.0';
 const TWITCH_GQL = 'https://gql.twitch.tv/gql';
 const CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
 const CLAIM_DROP_HASH = 'a455deea71bdc9015b78eb49f4acfbce8baa7ccbedd28e549bb025bd0f751930';
@@ -23,16 +24,70 @@ const BROWSER_HEADERS = {
   'Referer': TWITCH_ORIGIN + '/',
 };
 
-// Kick (public web API; auth needed for progress/claim)
-const KICK_WEB = 'https://web.kick.com/api/v1';
-const KICK_SITE = 'https://kick.com';
-const KICK_HEADERS = {
-  'User-Agent': USER_AGENT,
-  'Accept': 'application/json',
-  'Accept-Language': 'en-US,en;q=0.9',
-  'Origin': KICK_SITE,
-  'Referer': KICK_SITE + '/',
+// ---------------------------------------------------------------------------
+// Kick constants (one place so protocol drift is a one-line fix)
+// ---------------------------------------------------------------------------
+const KICK = {
+  CLIENT_TOKEN: 'e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823',
+  SITE: 'https://kick.com',
+  WEB: 'https://web.kick.com/api/v1',
+  API_V1: 'https://kick.com/api/v1',
+  API_V2: 'https://kick.com/api/v2',
+  WS_VIEWER: 'https://websockets.kick.com/viewer/v1',
+  WS_WSS: 'wss://websockets.kick.com/viewer/v1/connect',
+  TV_LINK: 'https://kick.com/tv/login',
+  TV_AUTH: 'https://kick.com/api/tv/link/authenticate',
+  SETTINGS: 'https://kick.com/api/internal/settings/global',
+  UA: USER_AGENT,
+  // watch protocol
+  HANDSHAKE_MS: 15000,
+  PING_MS: 30000,
+  WATCH_EVENT_DEFAULT_MS: 120000,
+  WATCH_EVENT_MIN_MS: 30000,
+  WATCH_EVENT_MAX_MS: 300000,
+  SETTINGS_CACHE_MS: 10 * 60000,
+  TARGET_REFRESH_MS: 60000,
+  PROGRESS_POLL_MS: 60000,
+  CLAIM_COOLDOWN_MS: 10 * 60000,
+  RECONNECT_MIN_MS: 5000,
+  RECONNECT_MAX_MS: 120000,
+  RECONNECT_STABLE_MS: 60000,
+  TOKEN_FILE: null, // set after DATA_DIR
 };
+
+function kickBaseHeaders() {
+  return {
+    'User-Agent': KICK.UA,
+    'Accept': 'application/json',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Referer': KICK.SITE + '/',
+    'Origin': KICK.SITE,
+  };
+}
+
+// Bearer-eligible by parsed host+path (never substring). See research §4.
+function kickBearerEligible(urlStr) {
+  let u;
+  try { u = new URL(urlStr); } catch { return false; }
+  if (u.protocol !== 'https:' && u.protocol !== 'wss:') return false;
+  const host = u.hostname.toLowerCase();
+  const p = u.pathname;
+  if (host === 'web.kick.com' || host === 'websockets.kick.com') return true;
+  if (host === 'kick.com' && (p === '/api/v1/user' || p === '/api/v1/user/livestreams')) return true;
+  return false;
+}
+
+function kickHeaders(urlStr, { auth = false, clientToken = true } = {}) {
+  const h = kickBaseHeaders();
+  if (clientToken) h['X-Client-Token'] = KICK.CLIENT_TOKEN;
+  if (auth && kickToken && kickBearerEligible(urlStr)) h['Authorization'] = `Bearer ${kickToken}`;
+  return h;
+}
+
+// Back-compat aliases for untouched code paths (kept minimal)
+const KICK_WEB = KICK.WEB;
+const KICK_SITE = KICK.SITE;
+const KICK_HEADERS = kickBaseHeaders();
 // Twitch only credits ONE drop session at a time, so watching more than one
 // channel cannot speed anything up (verified: a second channel's campaign did
 // not advance while the first was earning).
@@ -79,6 +134,7 @@ const jsonOut = hasFlag('--json');
 const showVersion = hasFlag('--version') || hasFlag('-v');
 const showHelp = hasFlag('--help') || hasFlag('-h');
 const autoMode = hasFlag('--auto');
+const kickLoginMode = hasFlag('--kick-login');
 const catalogMode = hasFlag('--catalog');
 const gameArg = argValue('--game') || argValue('-g') || null;
 const gameMode = !!gameArg;
@@ -86,7 +142,7 @@ let channelList = argValue('--channels') || argValue('--channel') || argValue('-
 if (gameMode) channelList = null;
 
 const wantTwitch = hasFlag('--twitch');
-const wantKick = hasFlag('--kick');
+const wantKick = hasFlag('--kick') || hasFlag('--kick-login');
 const serviceFlagsExplicit = wantTwitch || wantKick;
 const services = (wantTwitch || wantKick)
   ? [...(wantTwitch ? ['twitch'] : []), ...(wantKick ? ['kick'] : [])]
@@ -118,6 +174,7 @@ USAGE
   node index.js --twitch -c oilrats   specific Twitch channel
   node index.js --game rust           collect every drop for a game (Twitch)
   node index.js --kick --game rust    collect drops for a game on Kick
+  node index.js --kick --kick-login   link Kick account (TV code, headless)
   node index.js --twitch --kick --game rust   mine both services
   node index.js --oneshot --json      one pass, machine-readable
 
@@ -134,6 +191,7 @@ OPTIONS
   --catalog           print the collected-vs-missing reward catalog and exit (Twitch).
   --json              machine-readable output (includes per-item "service").
   --token <t>         save a Twitch auth-token cookie value.
+  --kick-login        Kick TV-link device login (headless) and save token.
   --kick-token <t>    save a Kick session token (Bearer) for progress/claim.
   --login             one-time Twitch browser login.
   --debug             verbose internals.`);
@@ -181,216 +239,317 @@ let kickAccount = null;
 const kickEventsLog = [];
 let kickCampaigns = new Map(); // id -> normalized campaign
 const kickWatch = new Map();   // login -> {login, live, gameName, channelId, ...}
-const kickGains = new Map();
-let kickStatusLine = 'starting?';
+const kickGains = new Map();   // rewardId -> minutes gained this session
+let kickStatusLine = 'starting...';
 let kickCampaignError = null;
 let kickLastPick = null;
+let kickSettingsCache = { intervalMs: KICK.WATCH_EVENT_DEFAULT_MS, at: 0 };
+let kickLastProgressAt = 0;
 
 function kickLogEvent(msg) {
   kickEventsLog.push({ ts: Date.now(), msg });
   if (kickEventsLog.length > 60) kickEventsLog.shift();
-  if (jsonOut) console.error(`[kick] ${new Date().toLocaleTimeString()}  ${msg.replace(/\x1b\[[0-9;]*m/g, '')}`);
-  else if (quiet) console.log(`[kick] ${new Date().toLocaleTimeString()}  ${msg.replace(/\x1b\[[0-9;]*m/g, '')}`);
+  if (jsonOut) console.error('[kick] ' + new Date().toLocaleTimeString() + '  ' + msg.replace(/\x1b\[[0-9;]*m/g, ''));
+  else if (quiet) console.log('[kick] ' + new Date().toLocaleTimeString() + '  ' + msg.replace(/\x1b\[[0-9;]*m/g, ''));
 }
 
-// ---------------------------------------------------------------------------
-// Kick adapter (public web API)
-// - Campaign discovery: GET https://web.kick.com/api/v1/drops/campaigns (no auth)
-// - Live category streams: GET https://kick.com/stream/livestreams/en?subcategory=<slug>
-// - Channel/playback: GET https://kick.com/api/v2/channels/<slug>
-// - Progress/claim: requires authenticated Kick session (Bearer) - not publicly
-//   documented; we support --kick-token <token> and report clearly when missing.
-// ---------------------------------------------------------------------------
-async function kickApi(url, { auth = false, timeout = 20000 } = {}) {
-  const headers = { ...KICK_HEADERS };
-  if (auth && kickToken) headers['Authorization'] = `Bearer ${kickToken}`;
+function kickDebug(label, data) {
+  if (!debug) return;
   try {
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeout) });
-    if (res.status === 401 || res.status === 403) return { __unauthorized: true, status: res.status };
-    if (res.status === 404) return { __notfound: true, status: 404 };
-    if (res.status === 429) return { __rate_limited: true };
-    const text = await res.text();
-    try { return JSON.parse(text); } catch { return { __bad: true, status: res.status, text: text.slice(0, 200) }; }
-  } catch (e) { return { __network_error: String(e.message || e) }; }
+    const body = typeof data === 'string' ? data : JSON.stringify(data);
+    console.error(C.dim('[kick][debug] ' + label + ': ' + String(body).slice(0, 1200)));
+  } catch {}
+}
+function kickSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+function kickErrMsg(r) {
+  if (!r) return 'no response';
+  if (r.__network_error) return r.__network_error;
+  if (r.__unauthorized) return 'auth ' + (r.status || 401);
+  if (r.__rate_limited) return 'rate limited (429)';
+  if (r.__bad) return ('bad response ' + (r.status || '')).trim();
+  return 'unknown error';
 }
 
-function kickNormalizeCampaign(c) {
-  const cat = c.category || {};
-  const drops = (c.rewards || []).map(r => ({
-    id: r.id,
-    name: r.name || null,
-    reward: r.name || null,
-    required: Math.max(0, Math.round((r.required_units || 0))),
-    requiredSubs: 0,
-    current: 0, // only available with auth; filled later if progress endpoint works
-    claimed: false,
-    instanceId: null,
-    image: r.image_url || null,
-  })).sort((a,b)=>a.required-b.required);
-  return {
-    id: c.id,
-    name: c.name || null,
-    status: c.status || null,
-    game: cat.name || null,
-    gameSlug: cat.slug || null,
-    gameId: cat.id != null ? String(cat.id) : null,
-    startsAt: c.starts_at || null,
-    endsAt: c.ends_at || null,
-    connectUrl: c.connect_url || c.url || null,
-    // Kick campaigns may list specific channels; empty means category-wide.
-    allowChannels: (c.channels || []).map(ch => (ch.slug || ch.username || ch.name || '').toLowerCase()).filter(Boolean),
-    allowChannelIds: (c.channels || []).map(ch => ch.id).filter(Boolean).map(String),
-    drops,
-    service: 'kick',
+async function kickApi(url, { auth = false, timeout = 20000, method = 'GET', body = null, clientToken = true, noStore = false } = {}) {
+  const headers = kickHeaders(url, { auth, clientToken });
+  const opts = { method, headers, signal: AbortSignal.timeout(timeout) };
+  if (noStore) opts.cache = 'no-store';
+  if (body != null) {
+    opts.body = typeof body === 'string' ? body : JSON.stringify(body);
+    headers['Content-Type'] = 'application/json';
+  }
+  let res;
+  try { res = await fetch(url, opts); }
+  catch (e) { return { __network_error: String(e.message || e) }; }
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  if (res.status === 401 || res.status === 403) return { __unauthorized: true, status: res.status, body: json || text.slice(0, 300) };
+  if (res.status === 404) return { __notfound: true, status: res.status, body: json || text.slice(0, 300) };
+  if (res.status === 429) return { __rate_limited: true, status: 429, body: json || text.slice(0, 300) };
+  if (!res.ok) return { __bad: true, status: res.status, body: json || text.slice(0, 500) };
+  if (json != null) { kickDebug(method + ' ' + url, json); return json; }
+  return { __bad: true, status: res.status, text: text.slice(0, 400) };
+}
+
+// --- auth / login ----------------------------------------------------------
+function saveKickToken(t) { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(KICK_TOKEN_FILE, String(t).trim(), 'utf8'); }
+const loadKickToken = () => { try { return fs.readFileSync(KICK_TOKEN_FILE, 'utf8').trim() || null; } catch { return null; } };
+
+async function kickVerifyAuth(tok) {
+  const prev = kickToken;
+  if (tok) kickToken = tok;
+  const r = await kickApi(KICK.API_V1 + '/user', { auth: true, timeout: 15000, clientToken: true });
+  if (r?.__unauthorized) { if (tok) kickToken = prev; return { ok: false, error: 'unauthorized (' + (r.status || 401) + ')' }; }
+  if (r?.__network_error || r?.__bad || r?.__rate_limited) { if (tok) kickToken = prev; return { ok: false, error: kickErrMsg(r) }; }
+  const id = r?.id ?? r?.user?.id ?? r?.data?.id;
+  const username = r?.username ?? r?.user?.username ?? r?.slug ?? r?.user?.slug ?? r?.data?.username;
+  if (!id && !username) { if (tok) kickToken = prev; return { ok: false, error: 'token not accepted (user endpoint returned no identity)' }; }
+  kickAccount = { id: id != null ? String(id) : null, username: username ? String(username) : null };
+  return { ok: true, account: kickAccount };
+}
+
+async function kickLoginTV() {
+  // Kick TV-link device flow (headless). Never prints the token.
+  const uuid = crypto.randomUUID().toUpperCase();
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const url = KICK.TV_LINK + '?uuid=' + encodeURIComponent(uuid) + '&code=' + encodeURIComponent(code);
+  console.log('');
+  console.log(KICK_THEME.accent(KICK_THEME.bold('Kick TV-link login')));
+  console.log('');
+  console.log('  1. On a device already signed into Kick (phone app is easiest), open:');
+  console.log('     ' + C.bold(url));
+  console.log('  2. Confirm the code: ' + KICK_THEME.accent(KICK_THEME.bold(code)));
+  console.log('  3. Waiting for approval (polling every 5s, 5 minute window)...');
+  console.log('');
+  const deadline = Date.now() + 5 * 60000;
+  while (Date.now() < deadline) {
+    const r = await kickApi(KICK.TV_AUTH + '/' + encodeURIComponent(uuid), {
+      method: 'POST', auth: false, clientToken: true, timeout: 15000,
+      body: { key: code },
+    });
+    if (r && !r.__bad && !r.__network_error && !r.__rate_limited && !r.__unauthorized && !r.__notfound) {
+      const tok = r.token || r.session_token || r.access_token || null;
+      if (tok) {
+        saveKickToken(tok);
+        kickToken = String(tok).trim();
+        const v = await kickVerifyAuth(kickToken);
+        if (!v.ok) throw new Error('Kick login returned a token but verification failed: ' + v.error);
+        console.log(KICK_THEME.green('  [ok]') + ' Kick login approved as ' + C.bold(v.account.username || v.account.id || 'kick user') + '. Token saved to .purple-pickaxe/token-kick');
+        console.log('');
+        return v.account;
+      }
+    }
+    if (debug && r) console.error(C.dim('[kick-login] waiting: ' + kickErrMsg(r)));
+    await kickSleep(5000);
+  }
+  throw new Error('Kick TV-link approval timed out (5 minutes). Run --kick-login again.');
+}
+
+
+// --- Kick viewer WebSocket (tabless watch accrual) -------------------------
+// Protocol per research §3: viewer token -> wss connect -> handshake 15s,
+// ping 30s, tracking.user.watch.livestream watch event at global interval.
+const kickWs = {
+  ws: null,
+  token: null,
+  connectedAt: 0,
+  lastEventAt: 0,
+  lastPongAt: 0,
+  target: null, // {login, channelId, livestreamId, vodId}
+  timers: { handshake: null, ping: null, watch: null, reconnect: null, refresh: null },
+  backoffMs: KICK.RECONNECT_MIN_MS,
+  shouldRun: false,
+  connecting: false,
+};
+
+function kickWsClearTimers() {
+  for (const k of Object.keys(kickWs.timers)) {
+    if (kickWs.timers[k]) { try { clearTimeout(kickWs.timers[k]); clearInterval(kickWs.timers[k]); } catch {} }
+    kickWs.timers[k] = null;
+  }
+}
+
+function kickWsSend(obj) {
+  try {
+    if (!kickWs.ws || kickWs.ws.readyState !== 1) return false;
+    kickWs.ws.send(JSON.stringify(obj));
+    return true;
+  } catch (e) {
+    if (debug) console.error(C.dim('[kick][ws] send error: ' + e.message));
+    return false;
+  }
+}
+
+function kickIdNum(v) {
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && String(n) === String(v).trim() ? n : v;
+}
+
+function kickBuildWatchEvent(target) {
+  const msg = {
+    name: 'tracking.user.watch.livestream',
+    channel_id: kickIdNum(target.channelId),
+    livestream_id: kickIdNum(target.livestreamId),
   };
+  if (target.vodId) msg.vod_id = String(target.vodId);
+  return { type: 'user_event', data: { message: msg } };
 }
 
-function kickCampaignActive(c) {
-  if (!c) return false;
-  const now = Date.now();
-  const s = c.startsAt ? Date.parse(c.startsAt) : NaN;
-  const e = c.endsAt ? Date.parse(c.endsAt) : NaN;
-  if (!Number.isNaN(s) && now < s) return false;
-  if (!Number.isNaN(e) && now > e) return false;
-  // status is informative; time window is authoritative
+async function kickGetViewerToken() {
+  const r = await kickApi(KICK.WS_VIEWER + '/token', { auth: true, clientToken: true, timeout: 15000 });
+  if (r && !r.__bad && !r.__network_error && !r.__unauthorized && !r.__rate_limited) {
+    const tok = r.token || r.data?.token || r.viewerToken || null;
+    if (tok) return String(tok);
+  }
+  throw new Error('Kick viewer token failed: ' + kickErrMsg(r));
+}
+
+function kickWsSendWatchEvent(reason) {
+  const t = kickWs.target;
+  if (!t || !t.channelId || !t.livestreamId) return false;
+  const ok = kickWsSend(kickBuildWatchEvent(t));
+  if (ok) {
+    kickWs.lastEventAt = Date.now();
+    if (debug) console.error(C.dim('[kick][ws] watch event sent (' + reason + ') ch=' + t.channelId + ' ls=' + t.livestreamId));
+  }
+  return ok;
+}
+
+function kickWsScheduleReconnect(reason) {
+  if (!kickWs.shouldRun) return;
+  if (kickWs.timers.reconnect) return;
+  const delay = kickWs.backoffMs;
+  kickWs.backoffMs = Math.min(KICK.RECONNECT_MAX_MS, Math.round(kickWs.backoffMs * 1.7));
+  if (debug) console.error(C.dim('[kick][ws] reconnect in ' + delay + 'ms (' + reason + ')'));
+  kickWs.timers.reconnect = setTimeout(() => {
+    kickWs.timers.reconnect = null;
+    kickWsConnect().catch(e => { if (debug) console.error(C.dim('[kick][ws] reconnect failed: ' + e.message)); kickWsScheduleReconnect('connect-error'); });
+  }, delay);
+}
+
+async function kickWsConnect() {
+  if (!kickWs.shouldRun || kickWs.connecting) return;
+  if (!WebSocket) throw new Error('ws module not available');
+  if (!kickWs.target || !kickWs.target.channelId) return;
+  kickWs.connecting = true;
+  try {
+    kickWsClearTimers();
+    try { if (kickWs.ws) kickWs.ws.close(); } catch {}
+    kickWs.ws = null;
+
+    const token = await kickGetViewerToken();
+    kickWs.token = token;
+    const url = KICK.WS_WSS + '?token=' + encodeURIComponent(token);
+    const headers = { 'User-Agent': KICK.UA, 'Origin': KICK.SITE, 'Accept': '*/*' };
+    const ws = new WebSocket(url, { headers, handshakeTimeout: 15000 });
+    kickWs.ws = ws;
+
+    ws.on('open', async () => {
+      kickWs.connectedAt = Date.now();
+      kickWs.lastPongAt = Date.now();
+      kickWs.connecting = false;
+      kickStatusLine = 'watching ' + (kickWs.target?.login || 'kick');
+      // Send watch event immediately on connect (per brief/research).
+      kickWsSendWatchEvent('connect');
+      // handshake every 15s
+      kickWs.timers.handshake = setInterval(() => {
+        const t = kickWs.target; if (!t || !t.channelId) return;
+        kickWsSend({ type: 'channel_handshake', data: { message: { channelId: kickIdNum(t.channelId) } } });
+      }, KICK.HANDSHAKE_MS);
+      // ping every 30s
+      kickWs.timers.ping = setInterval(() => { kickWsSend({ type: 'ping' }); }, KICK.PING_MS);
+      // watch event at settings interval
+      const intervalMs = await kickGetWatchIntervalMs();
+      kickWs.timers.watch = setInterval(() => { kickWsSendWatchEvent('interval'); }, intervalMs);
+      // reset backoff after stable connection
+      kickWs.timers.reconnect = null;
+      setTimeout(() => { if (kickWs.ws === ws && ws.readyState === 1) kickWs.backoffMs = KICK.RECONNECT_MIN_MS; }, KICK.RECONNECT_STABLE_MS);
+      kickLogEvent('watch WS connected for ' + (kickWs.target?.login || '?'));
+    });
+
+    ws.on('message', (data) => {
+      let msg = null;
+      try { msg = JSON.parse(String(data)); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'pong') { kickWs.lastPongAt = Date.now(); return; }
+      // server may ack/error; log only in debug
+      if (debug && msg.type && msg.type !== 'pong') console.error(C.dim('[kick][ws] <- ' + JSON.stringify(msg).slice(0, 300)));
+    });
+
+    ws.on('close', () => {
+      if (kickWs.ws === ws) kickWs.ws = null;
+      kickWs.connecting = false;
+      kickWsClearTimers();
+      if (kickWs.shouldRun) kickWsScheduleReconnect('close');
+    });
+    ws.on('error', (e) => {
+      if (debug) console.error(C.dim('[kick][ws] error: ' + e.message));
+      // close handler will schedule reconnect
+    });
+  } catch (e) {
+    kickWs.connecting = false;
+    if (debug) console.error(C.dim('[kick][ws] connect failed: ' + e.message));
+    kickWsScheduleReconnect('exception');
+  }
+}
+
+async function kickWsEnsureTarget(target) {
+  // target: {login, channelId, livestreamId, vodId, gameSlug}
+  if (!target || !target.channelId || !target.livestreamId) {
+    kickStatusLine = 'waiting for eligible live channel...';
+    return false;
+  }
+  const prev = kickWs.target;
+  const changed = !prev || String(prev.channelId) !== String(target.channelId) || String(prev.livestreamId) !== String(target.livestreamId);
+  kickWs.target = { ...target };
+  kickWs.shouldRun = true;
+
+  const st = kickWatch.get(target.login) || { login: target.login, watchedThisSession: 0 };
+  Object.assign(st, { live: true, channelId: target.channelId, livestreamId: target.livestreamId, vodId: target.vodId || null, gameName: target.gameName || st.gameName, gameSlug: target.gameSlug || st.gameSlug });
+  kickWatch.set(target.login, st);
+
+  if (!kickWs.ws || kickWs.ws.readyState !== 1) {
+    await kickWsConnect();
+    return true;
+  }
+  if (changed) {
+    kickLogEvent('switched watch target to ' + target.login + ' (livestream ' + target.livestreamId + ')');
+    kickWsSendWatchEvent('target-change');
+  }
   return true;
 }
-function kickCampaignHasWork(c) { return kickCampaignActive(c) && c.drops.some(d => !d.claimed && d.current < d.required); }
-function kickCampaignMatchesGame(c, gameName) {
-  if (!gameName) return true;
-  const needle = String(gameName).toLowerCase().replace(/[^a-z0-9]+/g,'');
-  const hayA = String(c.game || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
-  const hayB = String(c.gameSlug || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
-  return hayA === needle || hayB === needle || hayA.includes(needle) || hayB.includes(needle);
-}
 
-async function kickFetchCampaigns() {
-  const r = await kickApi(`${KICK_WEB}/drops/campaigns?limit=100`);
-  if (r?.__network_error) throw new Error(`Kick campaigns: ${r.__network_error}`);
-  const list = Array.isArray(r?.data) ? r.data : (Array.isArray(r) ? r : null);
-  if (!list) throw new Error(`Kick campaigns: unexpected response`);
-  const map = new Map();
-  for (const c of list) {
-    const n = kickNormalizeCampaign(c);
-    map.set(n.id, n);
-  }
-  kickCampaigns = map;
-  return map;
-}
 
-async function kickResolveCategorySlug(gameName) {
-  // Use subcategories search to map a name to a slug (e.g. "rust" -> "rust").
-  const q = encodeURIComponent(String(gameName || '').trim());
-  const r = await kickApi(`${KICK_SITE}/api/v1/subcategories?search=${q}`);
-  const list = Array.isArray(r?.data) ? r.data : (Array.isArray(r) ? r : []);
-  const needle = String(gameName).toLowerCase().replace(/[^a-z0-9]+/g,'');
-  let best = null;
-  for (const item of list) {
-    const slug = String(item.slug || '').toLowerCase();
-    const name = String(item.name || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
-    if (slug === needle || name === needle) { best = item; break; }
-    if (!best && (name.includes(needle) || needle.includes(name))) best = item;
-  }
-  return best ? { slug: best.slug, name: best.name, id: best.id } : { slug: String(gameName).toLowerCase().trim().replace(/\s+/g,'-'), name: gameName, id: null };
-}
-
-async function kickLiveChannelsForCategory(slug, limit = 20) {
-  // public livestream listing by subcategory slug
-  const r = await kickApi(`${KICK_SITE}/stream/livestreams/en?limit=${limit}&subcategory=${encodeURIComponent(slug)}`);
-  const items = Array.isArray(r?.data) ? r.data : [];
-  return items.filter(x => x && x.is_live !== false).map(x => {
-    const ch = x.channel || {};
-    return {
-      id: String(ch.id || x.channel_id || ''),
-      login: String(ch.slug || ch.username || '').toLowerCase(),
-      live: true,
-      viewers: x.viewer_count || 0,
-      gameSlug: slug,
-      gameName: x.categories?.[0]?.name || x.subcategory?.name || null,
-    };
-  }).filter(x => x.login);
-}
-
-async function kickChannelInfo(login) {
-  const r = await kickApi(`${KICK_SITE}/api/v2/channels/${encodeURIComponent(login)}`);
-  if (r?.__notfound || r?.__network_error) return null;
-  if (!r || !r.slug) return null;
-  const ls = r.livestream || null;
-  return {
-    id: String(r.id || ''),
-    login: String(r.slug || login).toLowerCase(),
-    live: !!ls && !!ls.is_live,
-    viewers: ls?.viewer_count || 0,
-    gameName: ls?.categories?.[0]?.name || ls?.subcategory?.name || null,
-    gameSlug: ls?.categories?.[0]?.slug || ls?.subcategory?.slug || null,
-    playbackUrl: r.playback_url || null,
-  };
-}
-
+// Optional debug probe (not used for accrual). Accrual uses viewer WS.
 async function kickWatchPass(login) {
-  // Mirror the Twitch approach: read the HLS playlist and HEAD chunks. Kick's
-  // playback URL is available from the public channel API.
   const info = await kickChannelInfo(login);
-  if (!info || !info.live || !info.playbackUrl) throw new Error('stream offline or no playback url');
-  const masterUrl = info.playbackUrl;
-  if (!/^https?:/i.test(masterUrl)) throw new Error('no playable stream url');
-  const master = await fetch(masterUrl, { headers: { 'User-Agent': USER_AGENT, 'Accept': '*/*' }, signal: AbortSignal.timeout(20000) });
+  if (!info || !info.live) throw new Error('stream offline');
+  if (!info.playbackUrl) return { chunks: 0, ok: 0, channel: info, note: 'no playback url' };
+  const master = await fetch(info.playbackUrl, { headers: { 'User-Agent': USER_AGENT, 'Accept': '*/*' }, signal: AbortSignal.timeout(20000) });
   const masterText = await master.text();
-  if (master.status >= 400) throw new Error(`playlist HTTP ${master.status}`);
+  if (master.status >= 400) throw new Error('playlist HTTP ' + master.status);
   const lines = masterText.split('\n').map(s => s.trim()).filter(Boolean);
   let mediaUrl = lines.filter(l => /^https?:/i.test(l)).pop();
-  if (!mediaUrl) {
-    const rel = lines.filter(l => l && !l.startsWith('#')).pop();
-    if (rel) { try { mediaUrl = new URL(rel, masterUrl).toString(); } catch {} }
-  }
+  if (!mediaUrl) { const rel = lines.filter(l => l && !l.startsWith('#')).pop(); if (rel) { try { mediaUrl = new URL(rel, info.playbackUrl).toString(); } catch {} } }
   if (!mediaUrl) throw new Error('no media playlist');
   const media = await fetch(mediaUrl, { headers: { 'User-Agent': USER_AGENT, 'Accept': '*/*', 'Connection': 'close' }, signal: AbortSignal.timeout(20000) });
-  if (media.status >= 400) throw new Error(`media playlist HTTP ${media.status}`);
+  if (media.status >= 400) throw new Error('media playlist HTTP ' + media.status);
   const body = await media.text();
   const segs = body.split('\n').map(s => s.trim()).filter(l => l && !l.startsWith('#'));
-  if (!segs.length) throw new Error('no chunks in playlist');
-  let ok = 0;
-  for (const seg of segs.slice(-6)) {
-    const url = /^https?:/i.test(seg) ? seg : new URL(seg, mediaUrl).toString();
-    try { const res = await fetch(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT, 'Connection': 'close' }, signal: AbortSignal.timeout(12000) }); if (res.ok) ok++; } catch {}
-  }
+  let ok = 0; for (const seg of segs.slice(-6)) { const u = /^https?:/i.test(seg) ? seg : new URL(seg, mediaUrl).toString(); try { const res = await fetch(u, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT, 'Connection': 'close' }, signal: AbortSignal.timeout(12000) }); if (res.ok) ok++; } catch {} }
   if (!ok) throw new Error('stream chunks unreachable');
   return { chunks: segs.length, ok, channel: info };
 }
 
-// ServiceAdapter-shaped Kick implementation. Kept intentionally small: the
-// Twitch adapter below is the existing implementation, with these methods
-// providing the same surface (discover/list/pick/watch/progress/claim/login).
-const KickAdapter = {
-  name: 'kick',
-  async discoverCampaigns(game) {
-    await kickFetchCampaigns();
-    const camps = [...kickCampaigns.values()].filter(c => kickCampaignMatchesGame(c, game));
-    return camps;
-  },
-  listDrops(campaign) { return (campaign && campaign.drops) || []; },
-  async pickChannel(campaign, gameSlug) {
-    const slug = gameSlug || campaign?.gameSlug || '';
-    if (!slug) return null;
-    const live = await kickLiveChannelsForCategory(slug, 20);
-    if (campaign?.allowChannels?.length) {
-      const allowed = new Set(campaign.allowChannels);
-      return live.find(ch => allowed.has(ch.login)) || null;
-    }
-    return live.sort((a,b) => (b.viewers||0)-(a.viewers||0))[0] || null;
-  },
-  async startWatch(channel) { return kickWatchPass(channel.login); },
-  onProgress(drop) { return { current: drop.current || 0, required: drop.required || 0 }; },
-  async claim(drop) {
-    // Kick's claim endpoint is session-authenticated; with no token we report
-    // manual claim instructions rather than leaking auth values.
-    if (!kickToken) return { ok: false, error: 'Kick auth required', manual: true };
-    return { ok: false, error: 'Kick claim endpoint is not publicly documented', manual: true };
-  },
-  async login(token) { if (token) saveKickToken(token); kickToken = token || loadKickToken(); return !!kickToken; },
-  async logout() { try { fs.unlinkSync(KICK_TOKEN_FILE); } catch {} kickToken = null; },
-};
-
+function kickWsStop() {
+  kickWs.shouldRun = false;
+  kickWsClearTimers();
+  try { if (kickWs.ws) kickWs.ws.close(); } catch {}
+  kickWs.ws = null;
+  kickWs.target = null;
+}
 function claimLog(msg) {
   try { fs.appendFileSync(CLAIM_LOG, new Date().toISOString() + ' ' + msg.replace(/\x1b\[[0-9;]*m/g, '') + '\n'); } catch {}
 }
@@ -407,7 +566,6 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 // token / pid
 const loadToken = () => { try { return fs.readFileSync(TOKEN_FILE, 'utf8').trim() || null; } catch { return null; } };
 function saveToken(t) { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(TOKEN_FILE, t.trim(), 'utf8'); }
-const loadKickToken = () => { try { return fs.readFileSync(KICK_TOKEN_FILE, 'utf8').trim() || null; } catch { return null; } };
 function saveKickToken(t) { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(KICK_TOKEN_FILE, t.trim(), 'utf8'); }
 function acquirePidLock() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -2046,9 +2204,16 @@ function kickJsonItems() {
   return [...kickCampaigns.values()].map(c => ({
     service: 'kick',
     campaignId: c.id, name: c.name, game: c.game, gameSlug: c.gameSlug,
-    status: c.status, endsAt: c.endsAt,
+    status: c.status, startsAt: c.startsAt, endsAt: c.endsAt,
     active: kickCampaignActive(c),
-    drops: c.drops.map(d => ({ service: 'kick', id: d.id, name: d.name, reward: d.reward, required: d.required, current: d.current, claimed: d.claimed, collected: d.claimed })),
+    connectUrl: c.connectUrl || null,
+    drops: c.drops.map(d => ({
+      service: 'kick', id: d.id, name: d.name, reward: d.reward,
+      required: d.required, current: d.current || 0, claimed: !!d.claimed,
+      collected: !!d.claimed, progress: d.progress || 0,
+      claimSuppressed: !!d.claimSuppressed, connectUrl: d.connectUrl || null,
+      image: d.image || null,
+    })),
   }));
 }
 
@@ -2113,83 +2278,385 @@ function renderJson() {
 }
 
 // --- Kick scan + dashboard -------------------------------------------------
+function kickNormalizeReward(r) {
+  const required = Math.max(0, Math.round(Number(r.required_units || 0)));
+  const img = r.image_url ? (String(r.image_url).startsWith('http') ? r.image_url : 'https://ext.cdn.kick.com/' + String(r.image_url).replace(/^\/+/, '')) : null;
+  return {
+    id: r.id, name: r.name || null, reward: r.name || null,
+    required, requiredSubs: 0, current: 0, claimed: false, progress: 0,
+    instanceId: null, image: img, externalId: r.external_id || null,
+    connectUrl: null, claimSuppressed: false, lastClaimAttempt: 0,
+  };
+}
+function kickNormalizeCampaign(c) {
+  const cat = c.category || {};
+  const drops = (c.rewards || []).map(kickNormalizeReward).sort((a,b)=>a.required-b.required);
+  return {
+    id: c.id, name: c.name || null, status: c.status || null,
+    game: cat.name || null, gameSlug: cat.slug || null, gameId: cat.id != null ? String(cat.id) : null,
+    startsAt: c.starts_at || null, endsAt: c.ends_at || null,
+    connectUrl: c.connect_url || c.url || null, ruleId: c.rule_id || null,
+    allowChannels: (c.channels || []).map(ch => String(ch.slug || ch.username || ch.name || '').toLowerCase()).filter(Boolean),
+    allowChannelIds: (c.channels || []).map(ch => ch.id).filter(Boolean).map(String),
+    drops, service: 'kick',
+  };
+}
+function kickCampaignActive(c) {
+  if (!c) return false;
+  const now = Date.now();
+  const s = c.startsAt ? Date.parse(c.startsAt) : NaN;
+  const e = c.endsAt ? Date.parse(c.endsAt) : NaN;
+  if (!Number.isNaN(s) && now < s) return false;
+  if (!Number.isNaN(e) && now > e) return false;
+  if (String(c.status || '').toLowerCase() === 'expired') return false;
+  return true;
+}
+function kickCampaignHasWork(c) {
+  return kickCampaignActive(c) && c.drops.some(d => !d.claimed && !d.claimSuppressed && d.current < d.required);
+}
+function kickCampaignMatchesGame(c, gameName) {
+  if (!gameName) return true;
+  const needle = String(gameName).toLowerCase().replace(/[^a-z0-9]+/g,'');
+  const hayA = String(c.game || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
+  const hayB = String(c.gameSlug || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
+  return hayA === needle || hayB === needle || hayA.includes(needle) || hayB.includes(needle) || needle.includes(hayA);
+}
+
+async function kickFetchCampaigns() {
+  const r = await kickApi(KICK.WEB + '/drops/campaigns', { auth: false, clientToken: true, timeout: 20000 });
+  if (r?.__network_error) throw new Error('Kick campaigns: ' + r.__network_error);
+  if (r?.__bad || r?.__unauthorized || r?.__rate_limited) throw new Error('Kick campaigns: ' + kickErrMsg(r));
+  const list = Array.isArray(r?.data) ? r.data : (Array.isArray(r) ? r : null);
+  if (!list) throw new Error('Kick campaigns: unexpected response');
+  const map = new Map();
+  for (const c of list) {
+    const n = kickNormalizeCampaign(c);
+    const prev = kickCampaigns.get(n.id);
+    if (prev) {
+      for (const d of n.drops) {
+        const pd = prev.drops.find(x => String(x.id) === String(d.id));
+        if (!pd) continue;
+        d.current = Math.max(d.current, pd.current || 0);
+        d.claimed = !!(d.claimed || pd.claimed);
+        d.progress = Math.max(d.progress || 0, pd.progress || 0);
+        d.claimSuppressed = !!pd.claimSuppressed;
+        d.connectUrl = pd.connectUrl || d.connectUrl;
+        d.lastClaimAttempt = pd.lastClaimAttempt || 0;
+      }
+    }
+    map.set(n.id, n);
+  }
+  kickCampaigns = map;
+  return map;
+}
+
+async function kickResolveCategory(gameName) {
+  const slug = String(gameName || '').trim().toLowerCase().replace(/\s+/g, '-');
+  if (!slug) return null;
+  const r = await kickApi(KICK.API_V1 + '/subcategories/' + encodeURIComponent(slug), { auth: false, clientToken: true, timeout: 15000 });
+  if (r && !r.__bad && !r.__network_error && !r.__notfound && !r.__unauthorized) {
+    const id = r.id ?? r?.data?.id;
+    const name = r.name ?? r?.data?.name ?? gameName;
+    const realSlug = r.slug ?? r?.data?.slug ?? slug;
+    if (id != null) return { id: Number(id), slug: String(realSlug), name: String(name) };
+  }
+  const sr = await kickApi(KICK.SITE + '/api/v1/subcategories?search=' + encodeURIComponent(gameName), { auth: false, clientToken: true, timeout: 15000 });
+  const list = Array.isArray(sr?.data) ? sr.data : (Array.isArray(sr) ? sr : []);
+  const needle = String(gameName).toLowerCase().replace(/[^a-z0-9]+/g,'');
+  for (const item of list) {
+    const s = String(item.slug || '').toLowerCase();
+    const n = String(item.name || '').toLowerCase().replace(/[^a-z0-9]+/g,'');
+    if (s === slug || n === needle) return { id: Number(item.id), slug: item.slug, name: item.name };
+  }
+  return { id: null, slug, name: gameName };
+}
+
+async function kickLiveChannelsForCategory(category, limit = 24) {
+  const catId = category?.id != null ? category.id : null;
+  let items = [];
+  if (catId != null) {
+    const r = await kickApi(KICK.WEB + '/livestreams?limit=' + limit + '&sort=viewer_count_desc&category_id=' + encodeURIComponent(String(catId)), { auth: false, clientToken: true, timeout: 20000 });
+    items = Array.isArray(r?.data) ? r.data : (Array.isArray(r?.livestreams) ? r.livestreams : []);
+  }
+  if (!items.length && category?.slug) {
+    const r = await kickApi(KICK.SITE + '/stream/livestreams/en?limit=' + limit + '&subcategory=' + encodeURIComponent(category.slug), { auth: false, clientToken: true, timeout: 20000 });
+    items = Array.isArray(r?.data) ? r.data : [];
+  }
+  return items.filter(x => x && x.is_live !== false).map(x => {
+    const ch = x.channel || {};
+    const slug = String(ch.slug || ch.username || x.slug || '').toLowerCase();
+    return {
+      id: String(ch.id || x.channel_id || ''),
+      login: slug,
+      live: true,
+      viewers: x.viewer_count || 0,
+      gameSlug: category?.slug || null,
+      gameName: x.categories?.[0]?.name || x.subcategory?.name || category?.name || null,
+      livestreamId: x.id ? String(x.id) : null,
+    };
+  }).filter(x => x.login);
+}
+
+async function kickChannelInfo(login) {
+  const r = await kickApi(KICK.API_V2 + '/channels/' + encodeURIComponent(login), { auth: false, clientToken: true, timeout: 15000 });
+  if (!r || r.__notfound || r.__network_error || r.__bad) return null;
+  const ls = r.livestream || null;
+  const info = {
+    id: r.id != null ? String(r.id) : '',
+    login: String(r.slug || login).toLowerCase(),
+    live: !!(ls && ls.is_live),
+    viewers: ls?.viewer_count || 0,
+    gameName: ls?.categories?.[0]?.name || ls?.subcategory?.name || null,
+    gameSlug: ls?.categories?.[0]?.slug || ls?.subcategory?.slug || null,
+    playbackUrl: r.playback_url || null,
+    livestreamId: ls?.id != null ? String(ls.id) : null,
+  };
+  // Enrich with /api/v2/channels/{slug}/info (no-store per brief).
+  try {
+    const u = KICK.API_V2 + '/channels/' + encodeURIComponent(login) + '/info';
+    const r2 = await fetch(u, { headers: kickHeaders(u, { auth: false, clientToken: true }), cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    const j = await r2.json().catch(() => null);
+    if (j && typeof j === 'object') {
+      if (j.id != null) info.id = String(j.id);
+      if (j.livestream && typeof j.livestream === 'object') {
+        if (j.livestream.id != null) info.livestreamId = String(j.livestream.id);
+        if (j.livestream.viewer_count != null) info.viewers = j.livestream.viewer_count;
+      }
+      if (j.category && j.category.slug) { info.gameSlug = info.gameSlug || j.category.slug; info.gameName = info.gameName || j.category.name; }
+      if (typeof j.is_live === 'boolean' && !j.is_live) { info.live = false; info.livestreamId = null; }
+    }
+  } catch {}
+  return info;
+}
+
+async function kickGetWatchIntervalMs() {
+  const now = Date.now();
+  if (now - kickSettingsCache.at < KICK.SETTINGS_CACHE_MS) return kickSettingsCache.intervalMs;
+  const r = await kickApi(KICK.SETTINGS, { auth: false, clientToken: true, timeout: 15000 });
+  let sec = KICK.WATCH_EVENT_DEFAULT_MS / 1000;
+  const v = r?.events?.['tracking.user.watch.livestream']?.interval
+    ?? r?.data?.events?.['tracking.user.watch.livestream']?.interval;
+  if (Number.isFinite(Number(v)) && Number(v) > 0) sec = Number(v);
+  const ms = Math.max(KICK.WATCH_EVENT_MIN_MS, Math.min(KICK.WATCH_EVENT_MAX_MS, Math.round(sec * 1000)));
+  kickSettingsCache = { intervalMs: ms, at: now };
+  return ms;
+}
+
+async function kickFetchProgress() {
+  if (!kickToken) return { ok: false, reason: 'no-token' };
+  const r = await kickApi(KICK.WEB + '/drops/progress', { auth: true, clientToken: true, timeout: 20000 });
+  if (r?.__unauthorized) return { ok: false, reason: 'unauthorized', detail: r.body };
+  if (r?.__rate_limited) return { ok: false, reason: 'rate-limited' };
+  if (r?.__network_error || r?.__bad) return { ok: false, reason: kickErrMsg(r), detail: r.body || r.text };
+  const list = Array.isArray(r?.data) ? r.data : (Array.isArray(r) ? r : []);
+  const byReward = new Map();
+  for (const camp of list) {
+    for (const rw of (camp.rewards || [])) {
+      if (rw && rw.id != null) byReward.set(String(rw.id), { ...rw, campaignId: camp.id, campaignName: camp.name });
+    }
+  }
+  let changed = false;
+  for (const c of kickCampaigns.values()) {
+    for (const d of c.drops) {
+      const p = byReward.get(String(d.id));
+      if (!p) continue;
+      const required = Math.max(1, Number(d.required || p.required_units || 0));
+      const progress = Math.max(0, Math.min(1, Number(p.progress || 0)));
+      const mins = Math.round(progress * required);
+      if (mins > d.current) { d.current = mins; changed = true; }
+      d.progress = progress;
+      if (p.claimed === true && !d.claimed) { d.claimed = true; changed = true; }
+      if (p.connect_url) d.connectUrl = p.connect_url;
+      if (p.required_units) d.required = Math.max(d.required, Math.round(Number(p.required_units)));
+      // Keep claim_id if API ever returns it (only send if present).
+      if (p.claim_id) d.claimId = String(p.claim_id);
+    }
+  }
+  return { ok: true, changed, count: byReward.size };
+}
+
+async function kickClaimReward(camp, drop) {
+  if (!kickToken) return { ok: false, error: 'auth required', manual: true };
+  if (drop.claimed || drop.claimSuppressed) return { ok: false, error: 'not-claimable' };
+  const now = Date.now();
+  if (now - (drop.lastClaimAttempt || 0) < KICK.CLAIM_COOLDOWN_MS) return { ok: false, error: 'cooldown' };
+  drop.lastClaimAttempt = now;
+  const body = { campaign_id: String(camp.id), reward_id: String(drop.id) };
+  if (drop.claimId) body.claim_id = String(drop.claimId); // only if Kick returned one
+  const r = await kickApi(KICK.WEB + '/drops/claim', { auth: true, clientToken: true, timeout: 20000, method: 'POST', body });
+  if (r && !r.__bad && !r.__unauthorized && !r.__network_error && !r.__rate_limited && !r.__notfound) {
+    // success payloads vary; treat any 2xx JSON as success unless explicitly rejected
+    if (r.success === false || r.error) {
+      // fall through to error handling
+    } else {
+      drop.claimed = true;
+      return { ok: true };
+    }
+  }
+  const bodyObj = r?.body && typeof r.body === 'object' ? r.body : (r && typeof r === 'object' && !r.__bad ? r : null);
+  const connectUrl = bodyObj?.connect_url || bodyObj?.data?.connect_url || null;
+  const code = bodyObj?.code || bodyObj?.error?.code || bodyObj?.error || null;
+  if (connectUrl || code === 'INVALID_CLAIM' || (r?.__bad && r.status >= 400 && r.status < 500)) {
+    if (connectUrl) {
+      drop.claimSuppressed = true;
+      drop.connectUrl = connectUrl;
+      return { ok: false, error: 'connect_required', connectUrl, suppressed: true };
+    }
+    return { ok: false, error: (typeof code === 'string' ? code : ('http ' + (r?.status || '4xx'))), detail: bodyObj || r?.body };
+  }
+  return { ok: false, error: kickErrMsg(r), detail: r?.body };
+}
+
+async function kickClaimPass() {
+  if (!kickToken) return { claimed: 0, suppressed: 0 };
+  let claimed = 0, suppressed = 0;
+  for (const c of kickCampaigns.values()) {
+    if (!kickCampaignActive(c)) continue;
+    for (const d of c.drops) {
+      if (d.claimed || d.claimSuppressed) continue;
+      if (d.required > 0 && d.current < d.required) continue;
+      const res = await kickClaimReward(c, d);
+      if (res.ok) { claimed++; kickLogEvent(GLYPH.check + ' claimed ' + (d.reward || d.name) + ' (' + c.name + ')'); }
+      else if (res.suppressed) { suppressed++; kickLogEvent('! ' + (d.reward || d.name) + ': link account to claim -> ' + res.connectUrl); }
+      else if (res.error && res.error !== 'cooldown' && res.error !== 'not-claimable' && debug) {
+        kickLogEvent('claim ' + (d.reward || d.name) + ': ' + res.error);
+      }
+    }
+  }
+  return { claimed, suppressed };
+}
+
+async function kickPickChannelForGame(game) {
+  const all = [...kickCampaigns.values()].filter(c => kickCampaignMatchesGame(c, game));
+  const active = all.filter(kickCampaignActive);
+  const workable = active.filter(kickCampaignHasWork);
+  if (!active.length) return { channel: null, campaign: null, reason: 'no active Kick drops for this game', active: [], workable: [] };
+  const category = await kickResolveCategory(game || active[0].gameSlug || active[0].game);
+  const live = category ? await kickLiveChannelsForCategory(category, 24) : [];
+  // Prefer a live channel that matches campaign allowlist (if any). Otherwise top viewer.
+  const allow = new Set();
+  for (const c of workable.length ? workable : active) for (const s of (c.allowChannels || [])) allow.add(String(s).toLowerCase());
+  let picked = null;
+  if (allow.size) picked = live.find(ch => allow.has(ch.login)) || null;
+  if (!picked) picked = live.sort((a,b)=>(b.viewers||0)-(a.viewers||0))[0] || null;
+  // Enrich with channel info for livestreamId (needed by WS watch protocol).
+  let info = null;
+  if (picked) {
+    info = await kickChannelInfo(picked.login);
+    if (info) picked = { ...picked, ...info, login: info.login || picked.login };
+  }
+  // Eligibility: if category known, ensure live channel is in same category when info says so.
+  if (picked && category?.slug && picked.gameSlug && String(picked.gameSlug).toLowerCase() !== String(category.slug).toLowerCase()) {
+    // stream switched category; treat as not eligible
+    picked = null; info = null;
+  }
+  const reason = picked ? null : (workable.length ? 'no eligible live Rust/Kick channel right now (or stream switched category)' : 'all active Kick drops for this game are claimed/suppressed');
+  return { channel: picked, campaign: (workable[0] || active[0] || null), reason, active, workable, category, liveCount: live.length };
+}
+
 async function kickScanGame(game) {
-  kickStatusLine = `scanning Kick for ${game || 'all games'}?`;
+  kickStatusLine = 'scanning Kick for ' + (game || 'all games') + '...';
   kickCampaignError = null;
   try {
-    // unlock any previously missing auth state without ever exposing it
     kickToken = kickToken || loadKickToken();
-    const all = await KickAdapter.discoverCampaigns(game);
-    const active = all.filter(kickCampaignActive);
-    // merge into state, preserving nothing else (Kick is discovery-first)
-    kickCampaigns.clear();
-    for (const c of all) kickCampaigns.set(c.id, c);
-    const gameCamps = active.filter(c => kickCampaignMatchesGame(c, game));
-    const slug = game ? (await kickResolveCategorySlug(game)).slug : null;
-    const live = slug ? await kickLiveChannelsForCategory(slug, 20) : [];
-    for (const ch of live) {
-      const st = kickWatch.get(ch.login) || { login: ch.login, watchedThisSession: 0 };
-      st.live = ch.live;
-      st.viewers = ch.viewers || 0;
-      st.gameName = ch.gameName || game || null;
-      st.gameSlug = ch.gameSlug || slug || null;
-      st.channelId = ch.id;
+    await kickFetchCampaigns();
+    const pick = await kickPickChannelForGame(game);
+    kickLastPick = pick;
+    // update watch map
+    const seen = new Set();
+    if (pick.channel) {
+      const ch = pick.channel;
+      seen.add(ch.login);
+      const st = kickWatch.get(ch.login) || { login: ch.login, watchedThisSession: 0, mining: false };
+      Object.assign(st, {
+        live: !!ch.live,
+        viewers: ch.viewers || 0,
+        gameName: ch.gameName || game || null,
+        gameSlug: ch.gameSlug || pick.category?.slug || null,
+        channelId: ch.id ? String(ch.id) : null,
+        livestreamId: ch.livestreamId ? String(ch.livestreamId) : null,
+        lastSeenAt: Date.now(),
+      });
       kickWatch.set(ch.login, st);
     }
-    for (const key of [...kickWatch.keys()]) if (!live.some(c => c.login === key)) kickWatch.delete(key);
-    const channel = await KickAdapter.pickChannel(gameCamps[0] || null, slug);
-    kickLastPick = {
-      channel: channel || null,
-      reason: channel ? null : (gameCamps.length ? 'no eligible channel is live for the remaining drops' : 'no active Kick drops for this game'),
-      campaign: gameCamps[0] || null,
-    };
-    kickStatusLine = channel ? `mining ${channel.login} on Kick` : (kickLastPick.reason);
-    if (!gameCamps.length) kickCampaignError = `no active Kick drops for ${game || 'this game'}`;
-    if (!kickToken) kickLogEvent('Kick progress/claim needs auth: set --kick-token <token> (see --help)');
+    for (const [k, st] of [...kickWatch.entries()]) {
+      if (!seen.has(k)) {
+        // mark missing as offline (failover will pick another)
+        st.live = false;
+        // keep entry for UI but stop mining
+        st.mining = false;
+        kickWatch.delete(k);
+      }
+    }
+    if (!pick.active.length) kickCampaignError = 'no active Kick drops for ' + (game || 'this game');
+    else if (!kickToken) kickStatusLine = pick.channel ? ('ready: ' + pick.channel.login + ' (auth needed for progress/claim)') : pick.reason;
+    else kickStatusLine = pick.channel ? ('watching ' + pick.channel.login) : pick.reason;
+    if (!kickToken) kickLogEvent('Kick progress/claim needs auth: run --kick-login or --kick-token <token>');
     return true;
   } catch (e) {
     kickCampaignError = e.message;
     kickStatusLine = 'Kick scan failed';
+    if (debug) console.error(C.dim('[kick] scan error: ' + (e.stack || e.message)));
     return false;
   }
+}
+
+async function kickRefreshProgressAndClaim() {
+  if (!kickToken) return;
+  const prog = await kickFetchProgress();
+  if (!prog.ok) {
+    if (prog.reason === 'unauthorized') {
+      kickCampaignError = 'Kick auth rejected (token expired/invalid). Run --kick-login again.';
+      kickStatusLine = 'auth required';
+    } else if (debug) {
+      kickLogEvent('progress unavailable: ' + prog.reason);
+    }
+    return;
+  }
+  if (prog.changed) kickLogEvent('progress updated (' + prog.count + ' rewards tracked)');
+  await kickClaimPass();
 }
 
 function renderKickSection(serviceBadge = true) {
   const T = KICK_THEME;
   const out = [];
-  const badge = serviceBadge ? `[${T.accent('KICK')}] ` : '';
-  out.push(RULEWithTheme(T, `KICK${gameArg ? '  ?  ' + gameArg : ''}`) + (badge ? '' : ''));
+  out.push(RULEWithTheme(T, `KICK${gameArg ? '  -  ' + gameArg : ''}`));
   const camps = [...kickCampaigns.values()].filter(c => kickCampaignMatchesGame(c, gameArg));
   const active = camps.filter(kickCampaignActive);
   const picked = kickLastPick;
   const ch = picked?.channel;
   if (ch) {
     const st = kickWatch.get(ch.login);
-    out.push(`  ${T.accent(GLYPH.live)}  ${T.bold(ch.login)}${ch.viewers ? T.dim(`  ?  ${ch.viewers} viewers`) : ''}  ${T.green('live')}`);
-    if (picked.campaign) out.push(`     ${T.dim('campaign')}  ${truncate(String(picked.campaign.name || shortId(picked.campaign.id)), 40)}`);
-    if (st?.watchError) out.push(`     ${T.yellow('watch')}  ${truncate(st.watchError, 50)}`);
+    const liveMark = st?.mining ? T.green(GLYPH.live) : T.accent(GLYPH.live);
+    out.push(`  ${liveMark}  ${T.bold(ch.login)}${ch.viewers ? T.dim('  -  ' + ch.viewers + ' viewers') : ''}  ${ch.live ? T.green('live') : T.dim('offline')}`);
+    if (picked.campaign) out.push(`     ${T.dim('campaign')}  ${truncate(String(picked.campaign.name || shortId(picked.campaign.id)), 44)}`);
+    if (kickAccount?.username) out.push(`     ${T.dim('account')}   ${truncate(kickAccount.username, 40)}`);
+    if (st?.watchError) out.push(`     ${T.yellow('watch')}     ${truncate(String(st.watchError), 60)}`);
   } else {
     out.push(`  ${T.yellow(GLYPH.dot)}  ${T.dim(kickCampaignError || kickStatusLine || 'no active drops')}`);
   }
   if (!active.length) {
-    out.push(`  ${T.dim('no active Kick drops for this game right now - discovery returned an empty state')}`);
+    out.push(`  ${T.dim('no active Kick drops for this game right now')}`);
     return out;
   }
   for (const c of active.slice(0, 12)) {
+    out.push(`  ${T.dim('campaign')}  ${T.bold(truncate(String(c.name || shortId(c.id)), 46))}`);
     for (const d of c.drops) {
-      const pct = d.required > 0 ? Math.round(100 * Math.min(1, d.current / d.required)) : 0;
+      const pct = d.required > 0 ? Math.round(100 * Math.min(1, (d.current || 0) / d.required)) : 0;
       const barW = 18;
       const filled = Math.round((barW * pct) / 100);
-      const bar = T.accent('?'.repeat(filled)) + T.dim('?'.repeat(barW - filled));
-      out.push(`  ${bar} ${String(pct).padStart(3)}%  ${truncate(String(d.reward || d.name || shortId(d.id)), 32).padEnd(33)}${T.dim(`${d.current}/${d.required}m`)}`);
+      const bar = T.accent('█'.repeat(filled)) + T.dim('░'.repeat(barW - filled));
+      const state = d.claimed ? T.green(' claimed') : (d.claimSuppressed ? T.yellow(' link required') : '');
+      out.push(`  ${bar} ${String(pct).padStart(3)}%  ${truncate(String(d.reward || d.name || shortId(d.id)), 30).padEnd(31)}${T.dim(String(d.current || 0) + '/' + d.required + 'm')}${state}`);
+      if (d.claimSuppressed && d.connectUrl) out.push(`     ${T.yellow('-> link account:')} ${T.dim(String(d.connectUrl))}`);
     }
   }
-  if (!kickToken) out.push(`  ${T.dim('progress requires Kick auth: node index.js --kick --kick-token "TOKEN"')}`);
-  const recent = kickEventsLog.slice(-3);
+  if (!kickToken) out.push(`  ${T.dim('progress/claim needs auth: node index.js --kick --kick-login  (or --kick-token <token>)')}`);
+  const recent = kickEventsLog.slice(-4);
   if (recent.length) {
     out.push('');
-    out.push(rule('KICK  ?  RECENT'));
-    for (const e of recent) out.push(`  ${T.dim('?')}  ${truncateAnsi(e.msg, termWidth() - 6)}`);
+    out.push(rule('KICK  -  RECENT'));
+    for (const e of recent) out.push(`  ${T.dim('-')}  ${truncateAnsi(e.msg, termWidth() - 6)}`);
   }
   return out;
 }
@@ -2505,8 +2972,14 @@ async function main() {
     process.exit(0);
   }
   const kickTokenArg = argValue('--kick-token');
-  if (kickTokenArg) { saveKickToken(kickTokenArg); kickToken = kickTokenArg; if (!quiet && !jsonOut) console.log(KICK_THEME.green('?') + ' Kick token saved'); }
+  if (kickTokenArg) { saveKickToken(kickTokenArg); kickToken = kickTokenArg; if (!quiet && !jsonOut) console.log(KICK_THEME.green('[ok]') + ' Kick token saved'); }
   else kickToken = loadKickToken();
+
+  if (kickLoginMode) {
+    await kickLoginTV();
+    // if only logging in, exit; if also mining, continue
+    if (!services.includes('kick') || (!gameArg && !oneshot && !wantTwitch)) process.exit(0);
+  }
 
   // Kick-only mode never requires Twitch auth.
   const needsTwitch = services.includes('twitch');
@@ -2559,25 +3032,32 @@ async function main() {
 
   // Kick discovery can run with no auth (public web endpoint).
   if (services.includes('kick')) {
-    await kickScanGame(gameArg);
-    if (oneshot) {
-      if (kickLastPick?.channel) {
-        try {
-          const res = await kickWatchPass(kickLastPick.channel.login);
-          if (res?.ok > 0) {
-            const st = kickWatch.get(kickLastPick.channel.login);
-            if (st) st.mining = true;
-            kickGains.set(kickLastPick.channel.login, (kickGains.get(kickLastPick.channel.login) || 0) + 1);
-            kickLogEvent(`live watch probe OK on ${kickLastPick.channel.login} (${res.ok}/${res.chunks} chunks)`);
-          }
-        } catch (e) {
-          const st = kickWatch.get(kickLastPick.channel.login);
-          if (st) st.watchError = e.message;
-          kickLogEvent(`live watch probe failed: ${e.message}`);
-        }
+    if (kickToken) {
+      const v = await kickVerifyAuth(kickToken);
+      if (v.ok) {
+        if (!quiet && !jsonOut) console.log(KICK_THEME.green('[ok]') + ' kick authed as ' + C.bold(v.account.username || v.account.id || 'user'));
+      } else {
+        kickLogEvent('Kick token present but not accepted: ' + v.error + ' (continuing with discovery only)');
       }
     }
+    await kickScanGame(gameArg);
+    if (kickToken) await kickRefreshProgressAndClaim();
   }
+
+  // Start Kick watch WS for continuous mode (oneshot just reports state).
+  if (services.includes('kick') && !oneshot && kickLastPick?.channel?.channelId && kickLastPick?.channel?.livestreamId) {
+    await kickWsEnsureTarget({
+      login: kickLastPick.channel.login,
+      channelId: kickLastPick.channel.channelId,
+      livestreamId: kickLastPick.channel.livestreamId,
+      vodId: kickLastPick.channel.vodId || null,
+      gameName: kickLastPick.channel.gameName,
+      gameSlug: kickLastPick.channel.gameSlug,
+    });
+    const st = kickWatch.get(kickLastPick.channel.login);
+    if (st) { st.mining = true; st.watchError = null; }
+  }
+
 
   if (oneshot) {
     if (needsTwitch) {
@@ -2633,13 +3113,13 @@ async function main() {
     process.exit(1);
   }
   let wantsReselect = false;
-  process.on('SIGINT', () => {
+  process.on('SIGINT', () => { try { /* allow ctrl+c logic below */ } catch {}
     if (wantsReselect) { browserShutdown(); releasePidLock(); process.exit(0); }
     wantsReselect = true;
     console.log('\n' + C.dim(gameMode ? 'ctrl+c ?2  quit' : 'ctrl+c  reselect channels  ?  twice  quit'));
   });
-  process.on('SIGTERM', () => { browserShutdown(); releasePidLock(); process.exit(0); });
-  process.on('exit', () => { browserShutdown(); releasePidLock(); });
+  process.on('SIGTERM', () => { try { kickWsStop(); } catch {} browserShutdown(); releasePidLock(); process.exit(0); });
+  process.on('exit', () => { try { kickWsStop(); } catch {} browserShutdown(); releasePidLock(); });
   process.on('unhandledRejection', (e) => { logEvent(`? unhandled: ${e?.message || e}`); });
 
   if (needsTwitch) {
@@ -2659,9 +3139,31 @@ async function main() {
   while (true) {
     const now = Date.now();
     try {
-      if (services.includes('kick') && now - lastKick >= GAME_SCAN_MS) {
+      if (services.includes('kick') && now - lastKick >= KICK.TARGET_REFRESH_MS) {
         lastKick = now;
         await kickScanGame(gameArg);
+        const pick = kickLastPick;
+        if (pick?.channel && pick.channel.live && pick.channel.channelId && pick.channel.livestreamId) {
+          await kickWsEnsureTarget({
+            login: pick.channel.login,
+            channelId: pick.channel.channelId,
+            livestreamId: pick.channel.livestreamId,
+            vodId: pick.channel.vodId || null,
+            gameName: pick.channel.gameName,
+            gameSlug: pick.channel.gameSlug,
+          });
+          const st = kickWatch.get(pick.channel.login);
+          if (st) { st.mining = true; st.watchError = null; }
+        } else {
+          if (kickWs.ws) kickLogEvent('no eligible live channel - pausing watch');
+          kickWsStop();
+          for (const st of kickWatch.values()) st.mining = false;
+          kickStatusLine = pick?.reason || 'no eligible live channel';
+        }
+        if (kickToken && (now - kickLastProgressAt >= KICK.PROGRESS_POLL_MS)) {
+          kickLastProgressAt = now;
+          await kickRefreshProgressAndClaim();
+        }
       }
       if (needsTwitch) {
         if (wantsReselect && isTTY && !gameMode) {
@@ -2725,20 +3227,7 @@ async function main() {
           if (jsonOut) console.log(renderJson());
         }
       }
-      if (services.includes('kick') && kickLastPick?.channel && !viewOnly && now - lastWatch >= WATCH_INTERVAL_MS) {
-        try {
-          const res = await kickWatchPass(kickLastPick.channel.login);
-          if (res?.ok > 0) {
-            const st = kickWatch.get(kickLastPick.channel.login);
-            if (st) { st.mining = true; st.watchError = null; }
-            kickGains.set(kickLastPick.channel.login, (kickGains.get(kickLastPick.channel.login) || 0) + 1);
-          }
-        } catch (e) {
-          const st = kickWatch.get(kickLastPick.channel.login);
-          if (st) { st.mining = false; st.watchError = e.message; }
-          if (debug) console.error(KICK_THEME.yellow(`[kick watch] ${e.message}`));
-        }
-      }
+      // Kick accrual uses the viewer WebSocket (no HLS probe). Progress/claim polled on scan tick.
       if (!jsonOut && !quiet && isTTY && now - lastDash >= 1000) {
         lastDash = now;
         console.clear();
