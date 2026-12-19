@@ -1940,7 +1940,7 @@ function renderMiningCampaign(camp, indent, barW) {
 
 // Game-mode dashboard: the goal is the game, not the channel. Everything the
 // game offers is listed as a roadmap; the top block is the stream we're on now.
-function renderGameDashboard() {
+function renderGameDashboard(opts = {}) {
   const out = [];
   const mins = Math.floor((Date.now() - startedAt) / 60000);
   const earned = [...gains.values()].reduce((a, b) => a + b, 0);
@@ -1950,9 +1950,11 @@ function renderGameDashboard() {
     C.dim(`v${VERSION}`),
     C.dim(`up ${humanMins(mins)}`),
   ].filter(Boolean).join(C.dim('  ·  '));
-  out.push('');
-  out.push(lineLR(`  ${C.magenta(C.bold('⛏  PURPLE PICKAXE'))}`, meta));
-  out.push(rule());
+  if (!opts.suppressHeader) {
+    out.push('');
+    out.push(lineLR(`  ${C.magenta(C.bold('⛏  PURPLE PICKAXE'))}`, meta));
+    out.push(rule());
+  }
 
   const camps = orderedGameCampaigns({ includeSubs: true });
   const watchable = camps.filter(campaignNeedsWatch);
@@ -2079,8 +2081,8 @@ function renderGameDashboard() {
   return out.join('\n');
 }
 
-function renderDashboard() {
-  if (gameMode) return renderGameDashboard();
+function renderDashboard(opts = {}) {
+  if (gameMode) return renderGameDashboard(opts);
   const out = [];
   const mins = Math.floor((Date.now() - startedAt) / 60000);
   const earned = [...gains.values()].reduce((a, b) => a + b, 0);
@@ -2090,9 +2092,11 @@ function renderDashboard() {
     C.dim(`v${VERSION}`),
     C.dim(`up ${humanMins(mins)}`),
   ].filter(Boolean).join(C.dim('  ·  '));
-  out.push('');
-  out.push(lineLR(`  ${C.magenta(C.bold('⛏  PURPLE PICKAXE'))}`, meta));
-  out.push(rule());
+  if (!opts.suppressHeader) {
+    out.push('');
+    out.push(lineLR(`  ${C.magenta(C.bold('⛏  PURPLE PICKAXE'))}`, meta));
+    out.push(rule());
+  }
 
   const watchRows = [...watch.values()];
   const activeIds = new Set();
@@ -2364,6 +2368,43 @@ async function kickResolveCategory(gameName) {
   return { id: null, slug, name: gameName };
 }
 
+// Campaign-specific eligible livestreams: GET /drops/campaigns/{id}/livestreams?lang_code=en
+// Returns the channels actually participating in this campaign (the main campaigns
+// payload's `channels` array is empty for Kick). Verified 2026-12-18: Rustmas 2026 -> 60.
+async function kickCampaignLivestreams(campaignId, langCode = 'en') {
+  if (!campaignId) return [];
+  const url = KICK.WEB + '/drops/campaigns/' + encodeURIComponent(String(campaignId)) + '/livestreams?lang_code=' + encodeURIComponent(langCode);
+  const r = await kickApi(url, { auth: false, clientToken: true, timeout: 20000 });
+  if (!r || r.__bad || r.__network_error || r.__unauthorized || r.__rate_limited || r.__notfound) return [];
+  const items = Array.isArray(r?.data) ? r.data : (Array.isArray(r) ? r : []);
+  return items.map(x => {
+    const ch = x.channel || {};
+    return {
+      login: String(ch.slug || ch.username || '').toLowerCase(),
+      id: ch.id != null ? String(ch.id) : '',
+      username: ch.username || null,
+      profilePic: ch.profile_pic || null,
+      livestreamId: x.id ? String(x.id) : null,
+      gameName: x.category?.name || null,
+      gameSlug: x.category?.slug || null,
+      viewers: x.viewer_count || 0,
+      title: x.title || null,
+      live: true,
+    };
+  }).filter(x => x.login);
+}
+
+// Per-campaign eligible-channel cache (campaignId -> {at, list})
+const kickCampaignLiveCache = new Map();
+async function kickCampaignLivestreamsCached(campaignId, ttlMs = 60000) {
+  const now = Date.now();
+  const hit = kickCampaignLiveCache.get(String(campaignId));
+  if (hit && now - hit.at < ttlMs) return hit.list;
+  const list = await kickCampaignLivestreams(campaignId);
+  kickCampaignLiveCache.set(String(campaignId), { at: now, list });
+  return list;
+}
+
 async function kickLiveChannelsForCategory(category, limit = 24) {
   const catId = category?.id != null ? category.id : null;
   let items = [];
@@ -2525,13 +2566,21 @@ async function kickPickChannelForGame(game) {
   const workable = active.filter(kickCampaignHasWork);
   if (!active.length) return { channel: null, campaign: null, reason: 'no active Kick drops for this game', active: [], workable: [] };
   const category = await kickResolveCategory(game || active[0].gameSlug || active[0].game);
-  const live = category ? await kickLiveChannelsForCategory(category, 24) : [];
-  // Prefer a live channel that matches campaign allowlist (if any). Otherwise top viewer.
+  // Kick drops are per-campaign: eligible channels come from the campaign's own
+  // livestreams endpoint (the campaigns payload's channels[] is empty). Fall back
+  // to the category feed only if the campaign has no eligible livestreams.
+  const pickCampaign = workable[0] || active[0];
+  let eligible = [];
+  if (pickCampaign && pickCampaign.id) {
+    eligible = await kickCampaignLivestreamsCached(pickCampaign.id, 60000);
+  }
+  let live = eligible.length ? eligible : (category ? await kickLiveChannelsForCategory(category, 24) : []);
+  // Preferred: a live channel from the eligible list (campaign allowlist if present).
   const allow = new Set();
   for (const c of workable.length ? workable : active) for (const s of (c.allowChannels || [])) allow.add(String(s).toLowerCase());
   let picked = null;
   if (allow.size) picked = live.find(ch => allow.has(ch.login)) || null;
-  if (!picked) picked = live.sort((a,b)=>(b.viewers||0)-(a.viewers||0))[0] || null;
+  if (!picked) picked = live.slice().sort((a,b)=>(b.viewers||0)-(a.viewers||0))[0] || null;
   // Enrich with channel info for livestreamId (needed by WS watch protocol).
   let info = null;
   if (picked) {
@@ -2543,8 +2592,8 @@ async function kickPickChannelForGame(game) {
     // stream switched category; treat as not eligible
     picked = null; info = null;
   }
-  const reason = picked ? null : (workable.length ? 'no eligible live Rust/Kick channel right now (or stream switched category)' : 'all active Kick drops for this game are claimed/suppressed');
-  return { channel: picked, campaign: (workable[0] || active[0] || null), reason, active, workable, category, liveCount: live.length };
+  const reason = picked ? null : (eligible.length ? 'no eligible campaign channel is live right now' : (workable.length ? 'no eligible live Kick channel right now' : 'all active Kick drops for this game are claimed/suppressed'));
+  return { channel: picked, campaign: pickCampaign, reason, active, workable, category, liveCount: live.length, eligibleCount: eligible.length };
 }
 
 async function kickScanGame(game) {
@@ -2584,7 +2633,7 @@ async function kickScanGame(game) {
     if (!pick.active.length) kickCampaignError = 'no active Kick drops for ' + (game || 'this game');
     else if (!kickToken) kickStatusLine = pick.channel ? ('ready: ' + pick.channel.login + ' (auth needed for progress/claim)') : pick.reason;
     else kickStatusLine = pick.channel ? ('watching ' + pick.channel.login) : pick.reason;
-    if (!kickToken) kickLogEvent('Kick progress/claim needs auth: run --kick-login (cookie scrape) or --kick-token <token>');
+    if (!kickToken) kickLogEvent('Kick progress/claim needs auth: --kick-login opens the login page, then --kick-token <session_token>');
     return true;
   } catch (e) {
     kickCampaignError = e.message;
@@ -2599,7 +2648,7 @@ async function kickRefreshProgressAndClaim() {
   const prog = await kickFetchProgress();
   if (!prog.ok) {
     if (prog.reason === 'unauthorized') {
-      kickCampaignError = 'Kick auth rejected (token expired/invalid). Run --kick-login (cookie scrape) again.';
+      kickCampaignError = 'Kick auth rejected (token expired/invalid). Re-run --kick-login then --kick-token.';
       kickStatusLine = 'auth required';
     } else if (debug) {
       kickLogEvent('progress unavailable: ' + prog.reason);
@@ -2613,7 +2662,7 @@ async function kickRefreshProgressAndClaim() {
 function renderKickSection(serviceBadge = true) {
   const T = KICK_THEME;
   const out = [];
-  out.push(RULEWithTheme(T, `KICK${gameArg ? '  -  ' + gameArg : ''}`));
+  if (serviceBadge) out.push(RULEWithTheme(T, `KICK${gameArg ? '  ·  ' + gameArg : ''}`));
   const camps = [...kickCampaigns.values()].filter(c => kickCampaignMatchesGame(c, gameArg));
   const active = camps.filter(kickCampaignActive);
   const picked = kickLastPick;
@@ -2621,7 +2670,8 @@ function renderKickSection(serviceBadge = true) {
   if (ch) {
     const st = kickWatch.get(ch.login);
     const liveMark = st?.mining ? T.green(GLYPH.live) : T.accent(GLYPH.live);
-    out.push(`  ${liveMark}  ${T.bold(ch.login)}${ch.viewers ? T.dim('  -  ' + ch.viewers + ' viewers') : ''}  ${ch.live ? T.green('live') : T.dim('offline')}`);
+    const viewers = ch.viewers ? T.dim('  ·  ' + ch.viewers.toLocaleString() + ' viewers') : '';
+    out.push(`  ${liveMark}  ${T.bold(ch.login)}${viewers}  ${ch.live ? T.green('live') : T.dim('offline')}`);
     if (picked.campaign) out.push(`     ${T.dim('campaign')}  ${truncate(String(picked.campaign.name || shortId(picked.campaign.id)), 44)}`);
     if (kickAccount?.username) out.push(`     ${T.dim('account')}   ${truncate(kickAccount.username, 40)}`);
     if (st?.watchError) out.push(`     ${T.yellow('watch')}     ${truncate(String(st.watchError), 60)}`);
@@ -2632,24 +2682,30 @@ function renderKickSection(serviceBadge = true) {
     out.push(`  ${T.dim('no active Kick drops for this game right now')}`);
     return out;
   }
-  for (const c of active.slice(0, 12)) {
-    out.push(`  ${T.dim('campaign')}  ${T.bold(truncate(String(c.name || shortId(c.id)), 46))}`);
+  // Only render the campaign that was picked (avoid duplicating the same campaign
+  // twice — one for the picked block and one for the campaign list).
+  const toShow = (picked?.campaign && active.some(c => String(c.id) === String(picked.campaign.id)))
+    ? [picked.campaign] : active.slice(0, 3);
+  for (const c of toShow) {
+    if (!picked?.campaign || String(c.id) !== String(picked?.campaign?.id)) {
+      out.push(`  ${T.dim('campaign')}  ${T.bold(truncate(String(c.name || shortId(c.id)), 46))}`);
+    }
     for (const d of c.drops) {
       const pct = d.required > 0 ? Math.round(100 * Math.min(1, (d.current || 0) / d.required)) : 0;
       const barW = 18;
       const filled = Math.round((barW * pct) / 100);
       const bar = T.accent('█'.repeat(filled)) + T.dim('░'.repeat(barW - filled));
-      const state = d.claimed ? T.green(' claimed') : (d.claimSuppressed ? T.yellow(' link required') : '');
+      const state = d.claimed ? T.green('  claimed') : (d.claimSuppressed ? T.yellow('  link required') : '');
       out.push(`  ${bar} ${String(pct).padStart(3)}%  ${truncate(String(d.reward || d.name || shortId(d.id)), 30).padEnd(31)}${T.dim(String(d.current || 0) + '/' + d.required + 'm')}${state}`);
-      if (d.claimSuppressed && d.connectUrl) out.push(`     ${T.yellow('-> link account:')} ${T.dim(String(d.connectUrl))}`);
+      if (d.claimSuppressed && d.connectUrl) out.push(`     ${T.yellow('→ link account:')} ${T.dim(String(d.connectUrl))}`);
     }
   }
-  if (!kickToken) out.push(`  ${T.dim('progress/claim needs auth: node index.js --kick --kick-login (cookie scrape)  (or --kick-token <token>)')}`);
-  const recent = kickEventsLog.slice(-4);
+  if (!kickToken) out.push(`  ${T.dim('auth needed for progress/claim →')} ${T.accent('node index.js --kick --kick-login')} ${T.dim('then --kick-token <session_token>')}`);
+  const recent = kickEventsLog.slice(-3);
   if (recent.length) {
     out.push('');
-    out.push(rule('KICK  -  RECENT'));
-    for (const e of recent) out.push(`  ${T.dim('-')}  ${truncateAnsi(e.msg, termWidth() - 6)}`);
+    out.push(`  ${T.dim('RECENT')}`);
+    for (const e of recent) out.push(`  ${T.dim('·')}  ${truncateAnsi(e.msg, termWidth() - 6)}`);
   }
   return out;
 }
@@ -2664,23 +2720,31 @@ function renderAllServicesDashboard() {
   const T = TWITCH_THEME;
   const K = KICK_THEME;
   const out = [];
-  const meta = [C.dim(`v${VERSION}`), C.dim(`up ${humanMins(Math.floor((Date.now()-startedAt)/60000))}`)].join(C.dim('  ?  '));
+  const mins = Math.floor((Date.now() - startedAt) / 60000);
+  const meta = [
+    accountLogin && C.dim(accountLogin),
+    C.dim(`v${VERSION}`),
+    C.dim(`up ${humanMins(mins)}`),
+  ].filter(Boolean).join(C.dim('  ·  '));
   out.push('');
-  out.push(lineLR(`  ${T.accent(T.bold('?  PURPLE PICKAXE'))}`, meta));
-  out.push(rule(`[${T.accent('TWITCH')}]  +  [${K.accent('KICK')}]`));
+  // One unified banner for both services — no nested PURPLE PICKAXE headers.
+  out.push(lineLR(`  ${T.accent(T.bold('⛏  PURPLE PICKAXE'))}  ${T.dim('TWITCH')}  ${C.dim('+')}  ${K.dim('KICK')}`, meta));
   const wide = termWidth() >= 140;
   const savedCols = process.env.COLUMNS;
   if (wide) process.env.COLUMNS = String(Math.floor((termWidth() - 3) / 2));
-  const tw = hasTwitch ? renderDashboard().split('\n') : [];
+  const tw = hasTwitch ? renderDashboard({ suppressHeader: true }).split('\n') : [];
   const ks = hasKick ? renderKickSection(false).join('\n').split('\n') : [];
   if (savedCols === undefined) delete process.env.COLUMNS; else process.env.COLUMNS = savedCols;
   if (wide) {
     // side-by-side panels with a strict gutter; every line truncated to fit
     const col = Math.floor((termWidth() - 3) / 2);
+    // top rules for each column
+    out.push(T.accent('  [TWITCH] ' + '─'.repeat(Math.max(0, col - 11))) + ' │ ' + K.accent('  [KICK] ' + '─'.repeat(Math.max(0, col - 9))));
     for (let i = 0; i < Math.max(tw.length, ks.length); i++) {
       const a = truncateAnsi(tw[i] || '', col);
       const b = truncateAnsi(ks[i] || '', col);
-      out.push(a + ' ? ' + b + ' '.repeat(Math.max(0, col - stripAnsi(b).length)));
+      const aPad = Math.max(0, col - stripAnsi(a).length);
+      out.push(a + ' '.repeat(aPad) + ' │ ' + b + ' '.repeat(Math.max(0, col - stripAnsi(b).length)));
     }
   } else {
     out.push('');
@@ -2701,7 +2765,7 @@ function renderAllServicesDashboard() {
 function RULEWithTheme(T, label) {
   const width = termWidth();
   const head = `  [${stripAnsi(T.accent(label))}]  `;
-  return T.accent(head + '?'.repeat(Math.max(0, width - stripAnsi(head).length)));
+  return T.accent(head + '─'.repeat(Math.max(0, width - stripAnsi(head).length)));
 }
 
 function errorPanel(what, why, fix) {
