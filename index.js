@@ -118,9 +118,9 @@ const BROWSER_PORT_FILE = path.join(DATA_DIR, 'browser-port');
 const BROWSER_PORT = 9845;
 const CHROME_PROFILE = path.join(DATA_DIR, 'browser-profile');
 const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
   path.join(process.env.LOCALAPPDATA || '', 'agent-browser', 'browsers'),
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  process.env.CHROME_PATH,
 ].filter(Boolean);
 const CLAIM_LOG = path.join(DATA_DIR, 'claims.log');
 const clientId_fp = { deviceId: null, sessionId: null, clientVersion: null };
