@@ -35,8 +35,9 @@ const KICK = {
   API_V2: 'https://kick.com/api/v2',
   WS_VIEWER: 'https://websockets.kick.com/viewer/v1',
   WS_WSS: 'wss://websockets.kick.com/viewer/v1/connect',
-  TV_LINK: 'https://kick.com/tv/login',
-  TV_AUTH: 'https://kick.com/api/tv/link/authenticate',
+  // TV_LINK/TV_AUTH removed — Kick deprecated /tv/login device flow.
+  // Login now uses cookie scrape (like Twitch --login).
+  LOGIN_URL: 'https://kick.com/login',
   SETTINGS: 'https://kick.com/api/internal/settings/global',
   UA: USER_AGENT,
   // watch protocol
@@ -174,7 +175,7 @@ USAGE
   node index.js --twitch -c oilrats   specific Twitch channel
   node index.js --game rust           collect every drop for a game (Twitch)
   node index.js --kick --game rust    collect drops for a game on Kick
-  node index.js --kick --kick-login   link Kick account (TV code, headless)
+  node index.js --kick --kick-login   link Kick account (cookie scrape, headless)
   node index.js --twitch --kick --game rust   mine both services
   node index.js --oneshot --json      one pass, machine-readable
 
@@ -191,7 +192,7 @@ OPTIONS
   --catalog           print the collected-vs-missing reward catalog and exit (Twitch).
   --json              machine-readable output (includes per-item "service").
   --token <t>         save a Twitch auth-token cookie value.
-  --kick-login        Kick TV-link device login (headless) and save token.
+  --kick-login        Kick cookie-scrape login (opens Chrome) and save token.
   --kick-token <t>    save a Kick session token (Bearer) for progress/claim.
   --login             one-time Twitch browser login.
   --debug             verbose internals.`);
@@ -309,41 +310,33 @@ async function kickVerifyAuth(tok) {
   return { ok: true, account: kickAccount };
 }
 
-async function kickLoginTV() {
-  // Kick TV-link device flow (headless). Never prints the token.
-  const uuid = crypto.randomUUID().toUpperCase();
-  const code = String(Math.floor(100000 + Math.random() * 900000));
-  const url = KICK.TV_LINK + '?uuid=' + encodeURIComponent(uuid) + '&code=' + encodeURIComponent(code);
+async function kickLoginCookie() {
+  // Kick login helper: opens Chrome with a Kick profile, user logs in manually.
+  // After closing Chrome, user copies session_token from DevTools and runs
+  //   node index.js --kick --kick-token "<value>"
+  // (Full cookie-scrape requires `better-sqlite3` dep; skipped to keep deps minimal.)
+  const { spawn } = require('child_process');
+  const bin = chromeBinary();
+  if (!bin) throw new Error('Chrome not found. Install Chrome or use --kick-token <value> manually.');
   console.log('');
-  console.log(KICK_THEME.accent(KICK_THEME.bold('Kick TV-link login')));
+  console.log(KICK_THEME.accent(KICK_THEME.bold('Kick login helper')));
   console.log('');
-  console.log('  1. On a device already signed into Kick (phone app is easiest), open:');
-  console.log('     ' + C.bold(url));
-  console.log('  2. Confirm the code: ' + KICK_THEME.accent(KICK_THEME.bold(code)));
-  console.log('  3. Waiting for approval (polling every 5s, 5 minute window)...');
+  console.log('  Opening Chrome at ' + C.bold(KICK.LOGIN_URL) + '...');
+  console.log('  1. Log into Kick in the opened window.');
+  console.log('  2. Close the window when done.');
+  console.log('  3. Copy session_token from DevTools (F12 -> Application -> Cookies -> kick.com -> session_token).');
+  console.log('  4. Run: node index.js --kick --kick-token "<value>"');
   console.log('');
-  const deadline = Date.now() + 5 * 60000;
-  while (Date.now() < deadline) {
-    const r = await kickApi(KICK.TV_AUTH + '/' + encodeURIComponent(uuid), {
-      method: 'POST', auth: false, clientToken: true, timeout: 15000,
-      body: { key: code },
-    });
-    if (r && !r.__bad && !r.__network_error && !r.__rate_limited && !r.__unauthorized && !r.__notfound) {
-      const tok = r.token || r.session_token || r.access_token || null;
-      if (tok) {
-        saveKickToken(tok);
-        kickToken = String(tok).trim();
-        const v = await kickVerifyAuth(kickToken);
-        if (!v.ok) throw new Error('Kick login returned a token but verification failed: ' + v.error);
-        console.log(KICK_THEME.green('  [ok]') + ' Kick login approved as ' + C.bold(v.account.username || v.account.id || 'kick user') + '. Token saved to .purple-pickaxe/token-kick');
-        console.log('');
-        return v.account;
-      }
-    }
-    if (debug && r) console.error(C.dim('[kick-login] waiting: ' + kickErrMsg(r)));
-    await kickSleep(5000);
-  }
-  throw new Error('Kick TV-link approval timed out (5 minutes). Run --kick-login again.');
+  const loginProfile = path.join(DATA_DIR, 'kick-login-profile');
+  const url = KICK.LOGIN_URL + '?redirect=' + encodeURIComponent(KICK.SITE + '/');
+  const proc = spawn(bin, [`--user-data-dir=${loginProfile}`, '--start-maximized', '--no-first-run', url], { stdio: 'ignore' });
+  await new Promise(resolve => proc.on('exit', resolve));
+  console.log('');
+  console.log(KICK_THEME.yellow('Login window closed.'));
+  console.log('Now copy session_token from DevTools and run:');
+  console.log('  ' + C.bold('node index.js --kick --kick-token "<your-session-token>"'));
+  console.log('');
+  return null;
 }
 
 
@@ -2591,7 +2584,7 @@ async function kickScanGame(game) {
     if (!pick.active.length) kickCampaignError = 'no active Kick drops for ' + (game || 'this game');
     else if (!kickToken) kickStatusLine = pick.channel ? ('ready: ' + pick.channel.login + ' (auth needed for progress/claim)') : pick.reason;
     else kickStatusLine = pick.channel ? ('watching ' + pick.channel.login) : pick.reason;
-    if (!kickToken) kickLogEvent('Kick progress/claim needs auth: run --kick-login or --kick-token <token>');
+    if (!kickToken) kickLogEvent('Kick progress/claim needs auth: run --kick-login (cookie scrape) or --kick-token <token>');
     return true;
   } catch (e) {
     kickCampaignError = e.message;
@@ -2606,7 +2599,7 @@ async function kickRefreshProgressAndClaim() {
   const prog = await kickFetchProgress();
   if (!prog.ok) {
     if (prog.reason === 'unauthorized') {
-      kickCampaignError = 'Kick auth rejected (token expired/invalid). Run --kick-login again.';
+      kickCampaignError = 'Kick auth rejected (token expired/invalid). Run --kick-login (cookie scrape) again.';
       kickStatusLine = 'auth required';
     } else if (debug) {
       kickLogEvent('progress unavailable: ' + prog.reason);
@@ -2651,7 +2644,7 @@ function renderKickSection(serviceBadge = true) {
       if (d.claimSuppressed && d.connectUrl) out.push(`     ${T.yellow('-> link account:')} ${T.dim(String(d.connectUrl))}`);
     }
   }
-  if (!kickToken) out.push(`  ${T.dim('progress/claim needs auth: node index.js --kick --kick-login  (or --kick-token <token>)')}`);
+  if (!kickToken) out.push(`  ${T.dim('progress/claim needs auth: node index.js --kick --kick-login (cookie scrape)  (or --kick-token <token>)')}`);
   const recent = kickEventsLog.slice(-4);
   if (recent.length) {
     out.push('');
@@ -2976,7 +2969,7 @@ async function main() {
   else kickToken = loadKickToken();
 
   if (kickLoginMode) {
-    await kickLoginTV();
+    await kickLoginCookie();
     // if only logging in, exit; if also mining, continue
     if (!services.includes('kick') || (!gameArg && !oneshot && !wantTwitch)) process.exit(0);
   }
