@@ -4,7 +4,7 @@
 
 Purple Pickaxe watches streams for you through the platforms' own APIs and claims drop rewards automatically. It runs headless (no Chrome window for Twitch mining), tracks progress per reward, fails over between channels, and shows everything in a live dual-service dashboard.
 
-![purple-pickaxe-cli dashboard](docs/screenshot.png)
+![purple-pickaxe-cli dashboard](docs/pp.png)
 
 ## Features
 
