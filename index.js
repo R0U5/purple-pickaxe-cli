@@ -81,7 +81,14 @@ function kickBearerEligible(urlStr) {
 function kickHeaders(urlStr, { auth = false, clientToken = true } = {}) {
   const h = kickBaseHeaders();
   if (clientToken) h['X-Client-Token'] = KICK.CLIENT_TOKEN;
-  if (auth && kickToken && kickBearerEligible(urlStr)) h['Authorization'] = `Bearer ${kickToken}`;
+  if (auth && kickToken && kickBearerEligible(urlStr)) {
+    // The session_token copied from DevTools cookies is URL-encoded (e.g. %3D).
+    // Kick expects the DECODED value in the Bearer header — raw returns 200 {}
+    // on /api/v1/user (no identity) even though it's the same token.
+    let tok = String(kickToken).trim();
+    try { tok = decodeURIComponent(tok); } catch {}
+    h['Authorization'] = `Bearer ${tok}`;
+  }
   return h;
 }
 
@@ -210,8 +217,19 @@ const makeTheme = (accentCode) => ({
 });
 const TWITCH_THEME = makeTheme('95'); // purple/magenta
 const KICK_THEME = makeTheme('92');   // slime green (bright green)
-// Back-compat alias (twitch code paths still reference C.*)
-const C = { ...TWITCH_THEME, cyan: TWITCH_THEME.accent, magenta: TWITCH_THEME.accent };
+// C = neutral palette. Service accents live ONLY on the service badges and
+// their progress bars (Twitch purple via TWITCH_THEME.accent, Kick green via
+// KICK_THEME.accent) — everything else stays normal (default / dim / bold).
+const C = {
+  bold: (s) => paint('1', s),
+  dim: (s) => paint('90', s),
+  green: (s) => paint('32', s),
+  yellow: (s) => paint('33', s),
+  red: (s) => paint('31', s),
+  accent: (s) => paint('0', s),   // neutral (was Twitch purple)
+  cyan: (s) => paint('0', s),     // neutral
+  magenta: (s) => paint('0', s),  // neutral
+};
 const THEME = { twitch: TWITCH_THEME, kick: KICK_THEME };
 const SERVICE_LABEL = { twitch: 'TWITCH', kick: 'KICK' };
 const themeFor = (svc) => THEME[svc] || TWITCH_THEME;
@@ -1896,7 +1914,9 @@ function lineLR(left, right) {
 function rule(label) {
   const width = termWidth();
   const head = label ? `  ${label} ` : '  ';
-  return C.accent(head + '─'.repeat(Math.max(0, width - stripAnsi(head).length)));
+  // Neutral section rules — Twitch purple / Kick green are reserved for the
+  // service badges and their own progress bars, not for every section header.
+  return C.dim(head + '─'.repeat(Math.max(0, width - stripAnsi(head).length)));
 }
 
 function humanMins(m) {
@@ -1909,7 +1929,8 @@ function humanMins(m) {
 function progressBar(cur, req, width) {
   const pct = req > 0 ? Math.max(0, Math.min(100, Math.round((cur / req) * 100))) : (cur > 0 ? 100 : 0);
   const filled = req > 0 ? Math.max(0, Math.min(width, Math.round((width * pct) / 100))) : 0;
-  return { pct, bar: C.accent('█'.repeat(filled)) + C.dim('░'.repeat(width - filled)) };
+  // Twitch's own progress bars stay purple (service accent); everything else neutral.
+  return { pct, bar: TWITCH_THEME.accent('█'.repeat(filled)) + C.dim('░'.repeat(width - filled)) };
 }
 
 function activeDrop(camp) {
@@ -2052,7 +2073,7 @@ function renderGameDashboard(opts = {}) {
     else if (campaignReadyToClaim(camp)) { marker = C.green('◆'); statusPlain = 'ready to claim'; }
     else {
       const pct = Math.round(100 * Math.min(1, d.current / Math.max(1, d.required)));
-      marker = curInfo && campaignMatchesChannel(camp, curInfo) ? C.cyan('▶') : C.dim('·');
+      marker = curInfo && campaignMatchesChannel(camp, curInfo) ? TWITCH_THEME.accent('▶') : C.dim('·');
       statusPlain = `${String(pct).padStart(3)}%  ≈${humanMins(Math.max(0, d.required - d.current))} left`;
     }
     const liveNames = liveChannelsFor(camp).map(ch => ch.login);
@@ -2738,54 +2759,98 @@ function renderKickSection(serviceBadge = true) {
   return out;
 }
 
+// Draw a boxed, full-width panel for one service.
+//   ╭─ TWITCH ─────────────...─────────╮
+//   │ body line ...                     │
+//   ╰───────────────────────────────────╯
+// body lines are already ANSI-coloured strings of visible width <= innerW.
+function boxPanel(title, accentFn, bodyLines, outerW, maxBodyLines = 0) {
+  const out = [];
+  const headTxt = ` ${title} `;
+  const left = `  ╭─`;
+  const fill = Math.max(0, outerW - stripAnsi(left).length - 1 - stripAnsi(headTxt).length - 1);
+  out.push(C.dim(left) + accentFn(C.bold(headTxt)) + C.dim('─'.repeat(fill) + '╮'));
+  const innerW = outerW - 6; // '  │ ' + content + ' │'
+  // Fit-to-terminal: trim trailing (least important) lines if the panel would
+  // be taller than the screen budget (keeps the top: GOAL, MINING, DROPS).
+  let body = bodyLines;
+  if (maxBodyLines > 0 && bodyLines.length > maxBodyLines) {
+    body = bodyLines.slice(0, maxBodyLines);
+    if (body.length >= 1) body = body.slice(0, -1).concat([C.dim('… (more below — enlarge the terminal to see the rest)')]);
+  }
+  for (const raw of body) {
+    const line = truncateAnsi(String(raw), innerW);
+    const pad = Math.max(0, innerW - stripAnsi(line).length);
+    out.push(C.dim('  │ ') + line + ' '.repeat(pad) + C.dim(' │'));
+  }
+  out.push(C.dim('  ╰' + '─'.repeat(Math.max(0, outerW - 4)) + '╯'));
+  return out;
+}
+
 function renderAllServicesDashboard() {
   const hasKick = services.includes('kick');
   const hasTwitch = services.includes('twitch');
-  if (!dualMode) {
-    if (hasKick && !hasTwitch) return renderKickSection().join('\n');
-    return renderDashboard();
-  }
-  const T = TWITCH_THEME;
-  const K = KICK_THEME;
-  const out = [];
-  const mins = Math.floor((Date.now() - startedAt) / 60000);
+  const outerW = termWidth();
+  const innerW = outerW - 6;
+  // Render a body at the inner width so its own rules/columns fit the box.
+  const renderAtWidth = (w, fn) => {
+    const saved = process.env.COLUMNS;
+    process.env.COLUMNS = String(w);
+    let res;
+    try { res = fn(); } finally {
+      if (saved === undefined) delete process.env.COLUMNS; else process.env.COLUMNS = saved;
+    }
+    return Array.isArray(res) ? res : String(res).split('\n');
+  };
   const meta = [
     accountLogin && C.dim(accountLogin),
     C.dim(`v${VERSION}`),
-    C.dim(`up ${humanMins(mins)}`),
+    C.dim(`up ${humanMins(Math.floor((Date.now() - startedAt) / 60000))}`),
   ].filter(Boolean).join(C.dim('  ·  '));
-  out.push('');
-  // One unified banner for both services — no nested PURPLE PICKAXE headers.
-  out.push(lineLR(`  ${T.accent(T.bold('⛏  PURPLE PICKAXE'))}  ${T.dim('TWITCH')}  ${C.dim('+')}  ${K.dim('KICK')}`, meta));
-  const wide = termWidth() >= 140;
-  const savedCols = process.env.COLUMNS;
-  if (wide) process.env.COLUMNS = String(Math.floor((termWidth() - 3) / 2));
-  const tw = hasTwitch ? renderDashboard({ suppressHeader: true }).split('\n') : [];
-  const ks = hasKick ? renderKickSection(false).join('\n').split('\n') : [];
-  if (savedCols === undefined) delete process.env.COLUMNS; else process.env.COLUMNS = savedCols;
+  const out = [''];
+  const rowsMax = (process.stdout.rows && process.stdout.rows > 0 ? process.stdout.rows : 40);
+  if (!dualMode) {
+    // Single service: same boxed window, one panel.
+    const maxBody = Math.max(6, rowsMax - 3 /*banner*/ - 2 /*box borders*/);
+    if (hasKick && !hasTwitch) {
+      out.push(lineLR(`  ${C.bold('⛏  PURPLE PICKAXE')}  ${KICK_THEME.accent('KICK')}`, meta));
+      out.push(...boxPanel('KICK', KICK_THEME.accent, renderAtWidth(innerW, () => renderKickSection(false)), outerW, maxBody));
+      return out.join('\n');
+    }
+    out.push(lineLR(`  ${C.bold('⛏  PURPLE PICKAXE')}  ${TWITCH_THEME.accent('TWITCH')}`, meta));
+    out.push(...boxPanel('TWITCH', TWITCH_THEME.accent, renderAtWidth(innerW, () => renderDashboard({ suppressHeader: true })), outerW, maxBody));
+    return out.join('\n');
+  }
+  // Dual mode: two clearly separated windows.
+  out.push(lineLR(`  ${C.bold('⛏  PURPLE PICKAXE')}  ${TWITCH_THEME.accent('TWITCH')} ${C.dim('+')} ${KICK_THEME.accent('KICK')}`, meta));
+  const wide = outerW >= 140;
+  // Height budget: keep the whole frame inside the terminal so the live redraw
+  // never has to scroll (alt-screen: content beyond rows scrolls the view).
+  const footerLines = 2; // blank + status line
   if (wide) {
-    // side-by-side panels with a strict gutter; every line truncated to fit
-    const col = Math.floor((termWidth() - 3) / 2);
-    // top rules for each column
-    out.push(T.accent('  [TWITCH] ' + '─'.repeat(Math.max(0, col - 11))) + ' │ ' + K.accent('  [KICK] ' + '─'.repeat(Math.max(0, col - 9))));
-    for (let i = 0; i < Math.max(tw.length, ks.length); i++) {
-      const a = truncateAnsi(tw[i] || '', col);
-      const b = truncateAnsi(ks[i] || '', col);
-      const aPad = Math.max(0, col - stripAnsi(a).length);
-      out.push(a + ' '.repeat(aPad) + ' │ ' + b + ' '.repeat(Math.max(0, col - stripAnsi(b).length)));
+    const colW = Math.floor((outerW - 1) / 2);
+    const colInner = colW - 6;
+    const maxBody = Math.max(6, rowsMax - 3 /*banner*/ - footerLines - 2 /*box borders*/);
+    const tw = hasTwitch ? renderAtWidth(colInner, () => renderDashboard({ suppressHeader: true })) : [];
+    const ks = hasKick ? renderAtWidth(colInner, () => renderKickSection(false)) : [];
+    const twBox = boxPanel('TWITCH', TWITCH_THEME.accent, tw, colW, maxBody);
+    const ksBox = boxPanel('KICK', KICK_THEME.accent, ks, colW, maxBody);
+    const n = Math.max(twBox.length, ksBox.length);
+    for (let i = 0; i < n; i++) {
+      const a = truncateAnsi(twBox[i] || '', colW);
+      const b = truncateAnsi(ksBox[i] || '', colW);
+      out.push(a + ' '.repeat(Math.max(0, colW - stripAnsi(a).length)) + ' ' + b);
     }
   } else {
-    out.push('');
-    out.push(RULEWithTheme(T, 'TWITCH'));
-    for (const l of tw) out.push(truncateAnsi(l, termWidth()));
-    out.push('');
-    out.push(RULEWithTheme(K, 'KICK'));
-    for (const l of ks) out.push(truncateAnsi(l, termWidth()));
+    const nPanels = (hasTwitch ? 1 : 0) + (hasKick ? 1 : 0);
+    const maxBody = Math.max(6, Math.floor((rowsMax - 3 - footerLines) / Math.max(1, nPanels)) - 2);
+    if (hasTwitch) out.push(...boxPanel('TWITCH', TWITCH_THEME.accent, renderAtWidth(innerW, () => renderDashboard({ suppressHeader: true })), outerW, maxBody));
+    if (hasKick) out.push(...boxPanel('KICK', KICK_THEME.accent, renderAtWidth(innerW, () => renderKickSection(false)), outerW, maxBody));
   }
   out.push('');
   out.push(lineLR(
-    `  ${T.accent('Twitch')}: ${T.dim(statusLine)}`,
-    `${K.accent('Kick')}: ${K.dim(kickStatusLine)}`
+    `  ${TWITCH_THEME.accent('Twitch')} ${C.dim('·')} ${C.dim(statusLine)}`,
+    `${KICK_THEME.accent('Kick')} ${C.dim('·')} ${C.dim(kickStatusLine)}`
   ));
   return out.join('\n');
 }
@@ -3322,31 +3387,32 @@ async function main() {
   }
 }
 
-// In-place dashboard redraw. console.clear() (ESC[2J) leaves a full copy of every
-// frame in the terminal scrollback (PowerShell copy/paste floods with banners).
-// Instead: move the cursor back up over the previous frame and repaint each
-// line, clearing to end-of-line. Falls back to console.clear() if not a TTY.
-let lastDashFrameLines = 0;
-function drawDashboardInPlace() {
-  const frame = renderAllServicesDashboard() + '\n' + (services.includes('kick') && services.includes('twitch') ? '' : renderFooter());
-  const lines = frame.split('\n');
-  if (!lastDashFrameLines) {
-    process.stdout.write(frame + '\n');
-  } else {
-    // Move cursor up to the first line of the previous frame.
-    process.stdout.write('\x1b[' + lastDashFrameLines + 'A');
-    for (let i = 0; i < lines.length; i++) {
-      process.stdout.write('\x1b[2K' + lines[i] + (i < lines.length - 1 ? '\n' : ''));
-    }
-    // If the new frame is shorter, clear the leftover lines below it.
-    const extra = lastDashFrameLines - lines.length;
-    if (extra > 0) {
-      for (let i = 0; i < extra; i++) process.stdout.write('\x1b[2K\n');
-      process.stdout.write('\x1b[' + extra + 'A');
-    }
-  }
-  lastDashFrameLines = lines.length;
+// Live dashboard uses the terminal's ALTERNATE SCREEN BUFFER (like top/less):
+// the dashboard owns a dedicated full-screen surface, every redraw is a simple
+// home+clear inside that buffer, and nothing is pushed into the normal
+// scrollback. On exit we restore the original screen and cursor.
+let altScreenActive = false;
+function enterAltScreen() {
+  if (altScreenActive || !isTTY) return;
+  altScreenActive = true;
+  process.stdout.write('\x1b[?1049h\x1b[?25l'); // alt screen + hide cursor
 }
+function leaveAltScreen() {
+  if (!altScreenActive) return;
+  altScreenActive = false;
+  try { process.stdout.write('\x1b[?25h\x1b[?1049l'); } catch {} // show cursor + restore screen
+}
+process.on('exit', () => { try { leaveAltScreen(); } catch {} });
+process.on('SIGINT', () => { try { leaveAltScreen(); } catch {} });
+
+function drawDashboardInPlace() {
+  enterAltScreen();
+  const footer = (services.includes('kick') && services.includes('twitch')) ? '' : (renderFooter() || '');
+  const frame = renderAllServicesDashboard() + (footer ? '\n' + footer : '');
+  // Home the cursor, clear to end of screen, repaint. No scrollback is touched.
+  process.stdout.write('\x1b[H\x1b[2J' + frame + '\n');
+}
+
 
 
 main().catch(e => { errorPanel('Fatal error', String(e.message || e), 'Run with --debug for details.'); browserShutdown(); releasePidLock(); process.exit(1); });
