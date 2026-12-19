@@ -3315,13 +3315,38 @@ async function main() {
       // Kick accrual uses the viewer WebSocket (no HLS probe). Progress/claim polled on scan tick.
       if (!jsonOut && !quiet && isTTY && now - lastDash >= 1000) {
         lastDash = now;
-        console.clear();
-        console.log(renderAllServicesDashboard());
-        console.log('\n' + (services.includes('kick') && services.includes('twitch') ? '' : renderFooter()));
+        drawDashboardInPlace();
       }
     } catch (e) { console.error(C.red('? ' + e.message)); }
     await sleep(1000);
   }
 }
+
+// In-place dashboard redraw. console.clear() (ESC[2J) leaves a full copy of every
+// frame in the terminal scrollback (PowerShell copy/paste floods with banners).
+// Instead: move the cursor back up over the previous frame and repaint each
+// line, clearing to end-of-line. Falls back to console.clear() if not a TTY.
+let lastDashFrameLines = 0;
+function drawDashboardInPlace() {
+  const frame = renderAllServicesDashboard() + '\n' + (services.includes('kick') && services.includes('twitch') ? '' : renderFooter());
+  const lines = frame.split('\n');
+  if (!lastDashFrameLines) {
+    process.stdout.write(frame + '\n');
+  } else {
+    // Move cursor up to the first line of the previous frame.
+    process.stdout.write('\x1b[' + lastDashFrameLines + 'A');
+    for (let i = 0; i < lines.length; i++) {
+      process.stdout.write('\x1b[2K' + lines[i] + (i < lines.length - 1 ? '\n' : ''));
+    }
+    // If the new frame is shorter, clear the leftover lines below it.
+    const extra = lastDashFrameLines - lines.length;
+    if (extra > 0) {
+      for (let i = 0; i < extra; i++) process.stdout.write('\x1b[2K\n');
+      process.stdout.write('\x1b[' + extra + 'A');
+    }
+  }
+  lastDashFrameLines = lines.length;
+}
+
 
 main().catch(e => { errorPanel('Fatal error', String(e.message || e), 'Run with --debug for details.'); browserShutdown(); releasePidLock(); process.exit(1); });
