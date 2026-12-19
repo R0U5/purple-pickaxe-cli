@@ -565,12 +565,33 @@ function acquirePidLock() {
   if (fs.existsSync(PID_FILE)) {
     const old = parseInt(fs.readFileSync(PID_FILE, 'utf8').trim(), 10);
     if (old && old !== process.pid) {
-      try { process.kill(old, 0); return false; }
-      catch (e) { if (e.code !== 'ESRCH') return false; }
+      // PIDs get reused: only treat the lock as live if that PID is still a
+      // node process running this CLI (a stale lock whose PID was reused by,
+      // e.g. firefox, must not block forever).
+      let alive = false;
+      try { process.kill(old, 0); alive = true; } catch (e) { alive = false; }
+      if (alive && !pidIsThisMiner(old)) alive = false; // reused PID -> stale
+      if (alive) return false;
     }
   }
   fs.writeFileSync(PID_FILE, String(process.pid), 'utf8');
   return true;
+}
+// True when `pid` is a node process whose command line mentions this CLI
+// (index.js / purple-pickaxe). Used to distinguish a real live miner from a
+// stale lock whose PID got reused by an unrelated process.
+function pidIsThisMiner(pid) {
+  try {
+    const cp = require('node:child_process');
+    const isMinerCmd = (out) => /index\.js/i.test(out) && !/openclaw/i.test(out);
+    if (process.platform === 'win32') {
+      // wmic is gone on Win11; use PowerShell's CIM query instead.
+      const out = cp.execSync(`powershell -NoProfile -NonInteractive -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine"`, { encoding: 'utf8', timeout: 6000, stdio: ['ignore', 'pipe', 'ignore'] });
+      return isMinerCmd(out);
+    }
+    const out = cp.execSync(`ps -p ${pid} -o args=`, { encoding: 'utf8', timeout: 4000 });
+    return isMinerCmd(out);
+  } catch { return false; }
 }
 function releasePidLock() {
   try { if (fs.readFileSync(PID_FILE, 'utf8').trim() === String(process.pid)) fs.unlinkSync(PID_FILE); } catch {}
