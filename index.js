@@ -109,7 +109,9 @@ const PLAYBACK_HASH = 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04
 const CURRENT_DROP_HASH = '4d06b702d25d652afb9ef835d2a550031f1cf762b193523a92166f40ea3d142b';
 const WATCH_INTERVAL_MS = 20000;
 
-const DATA_DIR = path.join(__dirname, '.purple-pickaxe');
+const DATA_DIR = process.env.PURPLE_PICKAXE_DATA_DIR
+  ? path.resolve(process.env.PURPLE_PICKAXE_DATA_DIR)
+  : path.join(__dirname, '.purple-pickaxe');
 const TOKEN_FILE = path.join(DATA_DIR, 'token'); // Twitch
 const KICK_TOKEN_FILE = path.join(DATA_DIR, 'token-kick');
 const PID_FILE = path.join(DATA_DIR, 'cli.pid');
