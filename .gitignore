@@ -1,3 +1,9 @@
 node_modules/
 .purple-pickaxe/
 handoff-prompt.txt
+
+packaging/dist/
+packaging/payload/
+packaging/assets/icon.ico
+packaging/assets/wizard*.bmp
+packaging/assets/icon-source.png

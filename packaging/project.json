@@ -1,0 +1,23 @@
+{
+  "appName": "Purple Pickaxe",
+  "appId": "PURPLE-PICKAXE-CLI",
+  "version": "1.12.0",
+  "stack": "node-cli",
+  "entry": "index.js",
+  "installDir": "{localappdata}\\Programs\\PurplePickaxe",
+  "publisher": "R0U5",
+  "supportUrl": "https://github.com/R0U5/purple-pickaxe-cli/issues",
+  "updatesUrl": "https://github.com/R0U5/purple-pickaxe-cli/releases",
+  "iconSource": "packaging/assets/icon-source.png",
+  "accent": "#7C3AED",
+  "gpu": false,
+  "needsNetwork": true,
+  "cli": true,
+  "signing": false,
+  "nodeVersion": "24.14.0",
+  "nodeSha256": "313fa40c0d7b18575821de8cb17483031fe07d95de5994f6f435f3b345f85c66",
+  "dataDir": "%APPDATA%\\PurplePickaxe",
+  "notes": "Per-user installer with the Node.js runtime bundled; tokens/progress live under %APPDATA%\\PurplePickaxe and survive uninstall.",
+  "launcher": "launcher/launcher.go",
+  "launcherName": "purple-pickaxe.exe"
+}
